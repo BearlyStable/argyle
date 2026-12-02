@@ -25,7 +25,8 @@ problems found in review), `test_compat` (static 3.6 guards).
 - Deterministic. No bare sleeps that race the code. Timing tests use short timeouts with generous margins
   (the suite is run on busy CI machines and six times in parallel). Use ephemeral ports (`--port 0`).
 - Leave nothing behind: sockets closed, tasks cancelled, subprocesses terminated (the base class checks).
-  Tests must pass under `python -X dev -W error` (ResourceWarning is an error).
+  Tests must pass `make strict`: `-X dev -W error`, and no "Exception ignored" in the output (a leak found by the
+  garbage collector after a test, which `-W error` alone cannot fail).
 - Skip, do not fail, where the platform cannot support a test (no IPv6, Linux-only behaviour), with a reason.
 - Run `make strict` before reporting. Do not edit the README: report the new per-module counts
   (`make counts`) and `docs-keeper` updates the tables.

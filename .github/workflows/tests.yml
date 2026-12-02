@@ -3,9 +3,12 @@
 # End-of-life interpreters (3.6 to 3.10) run in the official python:X-slim container, the same way
 # README.md suggests trying 3.6 locally; hosted runners no longer provide them reliably. Current
 # interpreters use actions/setup-python. From 3.7 on the suite runs in strict mode (-X dev turns on
-# ResourceWarning and asyncio debug checks, -W error makes any warning a failure); -X dev does not
+# ResourceWarning and asyncio debug checks, -W error makes a warning inside a test a failure); -X dev does not
 # exist on 3.6. Windows starts at 3.8, the first version whose default event loop (Proactor) is not
 # limited to 512 sockets by select(). A pushed v* tag must match what proxy.py --version prints.
+# -W error cannot fail a test for a warning raised in a finalizer (an unclosed socket found by the garbage
+# collector, a coroutine never awaited): Python prints "Exception ignored ..." and the run still passes, so every
+# job also fails on that line (bash runs with -o pipefail, so a failing suite still fails the step).
 name: tests
 
 on:
@@ -40,9 +43,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Run the test suite
-        run: >
-          docker run --rm -v "$PWD":/w:ro -w /w python:${{ matrix.python }}-slim
-          python ${{ matrix.flags }} -m unittest discover -s tests -t . -v
+        shell: bash
+        run: |
+          docker run --rm -v "$PWD":/w:ro -w /w python:${{ matrix.python }}-slim \
+            python ${{ matrix.flags }} -m unittest discover -s tests -t . -v 2>&1 | tee test.log
+          if grep -n "Exception ignored" test.log; then
+            echo "::error::something leaked outside a test (Exception ignored above)"; exit 1
+          fi
 
   supported:
     name: Python ${{ matrix.python }}
@@ -60,7 +67,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Run the test suite
-        run: python -X dev -W error -m unittest discover -s tests -t . -v
+        shell: bash
+        run: |
+          python -X dev -W error -m unittest discover -s tests -t . -v 2>&1 | tee test.log
+          if grep -n "Exception ignored" test.log; then
+            echo "::error::something leaked outside a test (Exception ignored above)"; exit 1
+          fi
 
   windows:
     name: Python ${{ matrix.python }} (Windows)
@@ -78,7 +90,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Run the test suite
-        run: python -X dev -W error -m unittest discover -s tests -t . -v
+        shell: bash
+        run: |
+          python -X dev -W error -m unittest discover -s tests -t . -v 2>&1 | tee test.log
+          if grep -n "Exception ignored" test.log; then
+            echo "::error::something leaked outside a test (Exception ignored above)"; exit 1
+          fi
 
   release-version:
     name: Tag matches --version

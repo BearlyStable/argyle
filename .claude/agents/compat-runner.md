@@ -14,9 +14,11 @@ You run the project's checks and report the facts. You never edit files and neve
 ## Run, in this order
 
 1. `make check`
-2. The strict suite, verbosely so skipped tests are named: `python3 -B -X dev -W error -m unittest discover -s tests
-   -t . -v 2>&1 | tail -n 400` (what `make strict` runs, plus `-v`; it takes a few minutes, so use a long timeout).
-   Skipped tests show as `... skipped '<reason>'`.
+2. The strict suite, verbosely so skipped tests are named: `log="$(mktemp)"; python3 -B -X dev -W error -m unittest
+   discover -s tests -t . -v >"$log" 2>&1; echo "exit $?"; tail -n 400 "$log"; grep -n "Exception ignored" "$log"`
+   (what `make strict` runs, plus `-v`; it takes a few minutes, so use a long timeout).
+   Skipped tests show as `... skipped '<reason>'`. Strict is FAIL if the exit status is not 0 **or** the log contains
+   "Exception ignored" (a leak found by the garbage collector after a test, which `-W error` alone cannot fail).
 3. `make py36`. It uses `python3.6` from PATH (or `PY36=/path/to/python3.6`), otherwise Docker. If it says the
    Python 3.6 check was NOT run (no interpreter, no Docker, or the interpreter is not 3.6), report it as not run.
 

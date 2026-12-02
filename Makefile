@@ -19,8 +19,17 @@ check:
 test:
 	$(PY) -B -m unittest discover -s tests -t .
 
+# -W error cannot fail a test for a warning raised in a finalizer (an unclosed socket or transport found by the
+# garbage collector, a coroutine never awaited): Python prints "Exception ignored ..." and the run still says OK.
+# So the output is checked for that line too.
 strict:
-	$(PY) -B -X dev -W error -m unittest discover -s tests -t .
+	@log="$$(mktemp)"; st="$$(mktemp)"; \
+	{ $(PY) -B -X dev -W error -m unittest discover -s tests -t . 2>&1; echo $$? >"$$st"; } | tee "$$log"; \
+	status=$$(cat "$$st"); \
+	if grep -n "Exception ignored" "$$log" >&2; then \
+	  echo "make strict: FAILED: something leaked outside a test (\"Exception ignored\" above)" >&2; status=1; \
+	fi; \
+	rm -f "$$log" "$$st"; exit $$status
 
 py36:
 ifneq ($(PY36),)
