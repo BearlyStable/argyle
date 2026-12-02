@@ -3,7 +3,20 @@
 All notable changes to `proxy.py`. Versions follow [semantic versioning](https://semver.org/); the version is in
 `proxy.py` itself (`python3 proxy.py --version`), and each release is a `vX.Y.Z` tag on the commit that sets it.
 
-## 1.1.0 (2026-10-15)
+## 2.0.0 (unreleased)
+
+Prepared as 1.1.0 in October and never released. Renamed to 2.0.0 on 2026-12-02 because it now refuses an empty
+`--host`, which 1.0.0 documented. The date is set when the `v2.0.0` tag is made.
+
+### Changed (incompatible)
+
+- **An empty `--host` is a usage error** (exit status 2). 1.0.0 documented `--host ''` as "listens on both" (every
+  IPv4 and IPv6 interface), so `--host "$BIND_ADDR"` with the variable unset opened the proxy on every interface,
+  without a word in the default silent mode. Spell the wildcards `0.0.0.0` (IPv4) or `::` (IPv6 only). One process
+  no longer listens on both families: for both, run two, one with each wildcard, on the same port (checked on Linux).
+- **Options must be spelled out in full.** `--verb`, `--po 9050` and `--au` are usage errors now. Abbreviations
+  were never documented: `--au` was silently taken as `--auth`, and adding `--version` had already made `--ver`
+  ambiguous. Spelling options in full means that a later option can never change what a command line means.
 
 ### Added
 
@@ -15,7 +28,7 @@ All notable changes to `proxy.py`. Versions follow [semantic versioning](https:/
   - The proxy accepts connections itself instead of through asyncio's server, whose Proactor accept path closes the
     listening socket for good after one failed accept (CPython gh-93821: a client that resets at the wrong moment, as
     a port scan does, would otherwise end service silently).
-- `--version` prints `proxy.py 1.1.0`.
+- `--version` prints `proxy.py 2.0.0`.
 - The MIT licence (`LICENSE`, and a notice at the top of `proxy.py`).
 - Python 3.15 is tested in CI.
 
@@ -35,11 +48,20 @@ All notable changes to `proxy.py`. Versions follow [semantic versioning](https:/
   `--version`. `make py36` uses a local `python3.6` when there is one, otherwise Docker.
 - The pre-commit hook checks the staged content, not the working tree; a Claude Code hook blocks commits that skip the
   hooks and force-pushes in any spelling.
+- `make strict` and every CI job also fail when the output contains "Exception ignored": a leak that the garbage
+  collector finds after a test (an unclosed socket, a coroutine never awaited), which `-W error` alone cannot fail.
+- On Linux no test needs DNS any more (Windows and macOS not checked): the unresolvable-`--host` test used a name that went to the nameserver (25 s when it
+  does not answer). The log escaping is checked for every code point from U+0080 to U+00FF and a seeded sample of the
+  rest; the `--version` tests no longer depend on the terminal width.
 
 ### Documentation
 
 - RFC 1928/1929 conformance matrix (`docs/CONFORMANCE.md`), a "Known limits" section from the security review, and
   corrected figures (suite timing, the `--verbose` flood under descriptor exhaustion, test counts).
+- Corrected on 2026-12-02: asyncio's retries after `EMFILE` grow the longer the exhaustion lasts, and `--verbose` with
+  an unread stderr pipe blocks the proxy. A reset is not seen on a side paused by backpressure. A stalled tunnel also
+  holds several MiB in kernel socket buffers. A chain through the proxy to itself stays open after its client leaves
+  while the far end stays open. The CI description now covers Windows and 3.15, and the test runs are dated.
 
 ## 1.0.0 (2026-10-09)
 

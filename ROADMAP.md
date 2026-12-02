@@ -1,6 +1,6 @@
 # Roadmap
 
-Last reviewed: 2026-10-15. Process and agents: [`docs/TEAM.md`](docs/TEAM.md). Constraints: [`CLAUDE.md`](CLAUDE.md).
+Last reviewed: 2026-12-02. Process and agents: [`docs/TEAM.md`](docs/TEAM.md). Constraints: [`CLAUDE.md`](CLAUDE.md).
 Tick an item only with evidence in the repo (a commit, a test, a file); `docs-keeper` checks that.
 
 ## Goals and non-goals
@@ -31,14 +31,19 @@ Checked by reading all of `proxy.py`, running the suite and exercising a live in
 | G1 | Met | `curl --proxy socks5h://` fetched a page through it. Raw probes: `UDP ASSOCIATE` and `BIND` get `REP 07`, unknown `ATYP` gets `REP 08`, a refused port gets `REP 05`, zero offered methods gets `05 FF`, a SOCKS4 greeting is dropped without a reply. All as documented. |
 | G2 | Met | With `--auth`: correct credentials work; wrong credentials fail (`curl: (97) User was rejected`); a client offering no authentication gets "no acceptable method". |
 | G3 | Met | Only standard-library imports; `test_compat` guards `proxy.py` and, since 2026-10-15, `tests/` (on 3.10+ through `sys.stdlib_module_names`, below that by where the module lives). |
-| G4 | Met | 2026-10-14: only 3.13.9 could be run here. 2026-10-15: the full suite was run at commit 42d0a04 on CPython 3.6.15, 3.7.12 (conda-forge), 3.8.20 to 3.14.8 (python-build-standalone) and 3.15.0, without Docker; all passed except one load-sensitive concurrency test on four versions, since fixed (M0.7). The release candidate was run the same way (README, Tests). Ubuntu 18.04's own 3.6.9 runs the proxy end to end in a VM. On GitHub, CI was green on 3.6 to 3.14 (M0.1). Windows: CI. |
-| G5 | Met | Defaults, `--auth` checks and the non-loopback warning behave as documented. Accepted and documented risks: clear-text RFC 1929, no rate limit, no cap. |
+| G4 | Met | 2026-10-14: only 3.13.9 could be run here. 2026-10-15: the full suite was run at commit 42d0a04 on CPython 3.6.15, 3.7.12 (conda-forge), 3.8.20 to 3.14.8 (python-build-standalone) and 3.15.0, without Docker; all passed except one load-sensitive concurrency test on four versions, since fixed (M0.7). The release candidate was run the same way. Ubuntu 18.04's own 3.6.9 runs the proxy end to end in a VM. On GitHub, CI was green on 3.6 to 3.14 (M0.1). Windows: CI. 2026-12-02: `make strict` on 3.13.15 and 3.14.10 here (M1.13 to M1.16). |
+| G5 | Met | Defaults, `--auth` checks and the non-loopback warning behave as documented. Accepted and documented risks: clear-text RFC 1929, no rate limit, no cap. 2026-12-02: the claim was false for an empty `--host` (`--host "$BIND_ADDR"` with the variable unset bound every interface, open and silent); now a usage error (M1.11). |
 | G6 | Met | With `ulimit -n 64` and 150 idle clients the proxy stayed up and served again as soon as descriptors were free; pinned by a test (M1.1). With `--verbose` that situation floods stderr: asyncio logs one traceback per failed `accept` (re-measured 2026-10-15: about 7,000 to 8,000 tracebacks, over 40,000 lines, in 20 s; the first figure, 1,800 lines, was about 20 times too low); silent mode is unaffected (M1.2). |
-| G7 | Met | Counts match the README table (`make counts`). The M0.7 review found the fuzz tests rarely got past the first byte and the ERROR-record guard had two blind spots; both fixed with mutation evidence (see M0.7). |
+| G7 | Met | Counts match the README table (`make counts`). The M0.7 review found the fuzz tests rarely got past the first byte and the ERROR-record guard had two blind spots; both fixed with mutation evidence (see M0.7). 2026-12-02: `-W error` cannot fail a leak found by the garbage collector after a test; `make strict` and CI now fail on "Exception ignored" (M1.14). |
 | G8 | Met | No evasion features. MIT licence since 2026-10-17 (M0.4). |
 
 Conclusion (2026-10-15): the project matches its goals on Linux, and Windows support was added (M1.6). Open: the
 release itself (M3.2); the licence is MIT (M0.4, 2026-10-17). The non-goals stay non-goals (M2, decided).
+
+Update (2026-12-02): this work had sat unmerged on `origin/release-1.1.0`; `main` was fast-forwarded to it. A second
+review found G5 false for an empty `--host`, a test that needed DNS, and a gap in the strict gate (M1.11 to M1.16).
+Because the empty `--host` change breaks what 1.0.0 documented, the release is 2.0.0. Open: the release (M3.2) and
+the Linux `EMFILE` retries (M1.17).
 
 ## M0: verify and tidy (do first)
 
@@ -88,6 +93,42 @@ release itself (M3.2); the licence is MIT (M0.4, 2026-10-17). The non-goals stay
   own accept loop: a client resetting in a loop kept the watched listener closed most of the time). CPython gh-93821
   was reproduced under Wine with Windows Python 3.13.16 (the listener closes after the first burst of resets).
 - [x] **M1.10** Python 3.15.0 (released 2026-10-01) passes the suite in strict mode; added to CI (Linux and Windows).
+- [x] **M1.11** An empty `--host` is a usage error (owner decision 2026-12-02, goal G5): it bound every interface, open
+  and silent, e.g. with `--host "$BIND_ADDR"` and the variable unset. Command line only; `Socks5Server(host="")`
+  is unchanged. Tests: `ParseArgsTests.test_empty_host_is_a_usage_error*` and `UsageErrorTests.test_empty_host_is_a_usage_error`
+  (red before, green after; the subprocess test showed the proxy listening on a wildcard before).
+- [x] **M1.12** Options must be spelled out in full (`allow_abbrev=False`; owner decision 2026-12-02): `--au` was taken
+  as `--auth`, and `--version` had made `--ver` ambiguous. Tests: `ParseArgsTests.test_abbreviated_*`,
+  `UsageErrorTests.test_abbreviated_option_is_not_accepted`.
+- [x] **M1.13** No test needs DNS (constraint 7): `test_unresolvable_host_exits_1_silently` used `--host 300.300.300.300`,
+  which glibc sends to the nameserver (25 s here, where it does not answer: the test timed out). It now uses
+  `::1%nosuchif0`, which glibc refuses locally with the same `gaierror` (a scope on a non-link-local address). No
+  guard catches the next such test; a machine whose nameserver does not answer shows it as a 20 s hang. Windows: CI.
+- [x] **M1.14** `make strict`, CI and `compat-runner` also fail on "Exception ignored" in the output: a warning raised
+  in a finalizer (an unclosed socket found by the garbage collector after a test) is printed, not raised, so
+  `-W error` alone passed three leaking scratch tests. Shown in a scratch copy: a leaking test fails the gate, a
+  clean run and a real failure behave as before; the current suite prints no such line on 3.13 or 3.14.
+- [x] **M1.15** Test quality: `_loggable` is checked for every code point U+0080 to U+00FF and 2,000 seeded others
+  (a mutant escaping only the five characters of the end-to-end test now fails); the `--version` tests set
+  `COLUMNS` (with `COLUMNS=12` exported, argparse wrapped the line and 9 tests failed).
+- [x] **M1.16** README corrections from the 2026-12-02 review: `EMFILE` retries grow, and `--verbose` with an
+  unread stderr pipe blocks; a reset on a side paused by backpressure is seen late; kernel socket memory per stalled
+  tunnel; a self-chain outlives its client while the far end stays open; the thread pool on 3.13+; the CI
+  paragraph (Windows, 3.15) and dated test runs.
+- [ ] **M1.17** On Linux, asyncio's accept loop does not stop at the first `EMFILE`: one wake-up makes up to 101
+  attempts and each schedules its own retry, so the attempts per second (and with `--verbose` the tracebacks) grow
+  the longer the exhaustion lasts (measured: 91, 303, 505, 606, 808, 1,111 records per second). Silent mode used about
+  1 to 3% of one CPU over two minutes, without growing. Recovery is slow with few free descriptors: connections
+  abandoned in the queue are accepted first (one free descriptor, about 55 queued: a new client waited 28 s). Lean: use the proxy's own accept loop (`_accept_loop`, already tested on Linux) there too,
+  or accept and document. *architect, then devils-advocate; behaviour change.*
+- [ ] **M0.8** Tooling gaps from the 2026-12-02 review (minor): the static 3.6 guard misses
+  `subprocess.run(capture_output=...)`, `from asyncio import create_task`, `wait_closed()` and some post-3.6 grammar;
+  the ask list misses `rm -fr`, `git checkout -- .` and `git restore .`; the read-only git allow rules permit
+  `git log --output=FILE`; actions are pinned by tag, not by commit. From the final 2.0.0 review: `FORCE_COLOR=1` on 3.14 fails
+  `test_help_lists_the_options_and_defaults` (coloured usage); the "nothing listens" connects in the two new CLI
+  usage-error tests run after the process has exited, so they cannot fail for their stated reason; with `-v`, CI
+  would also match "Exception ignored" in the first line of a test docstring, `make strict` would not (one shared
+  gate script would remove the five copies of the gate).
 
 ## M2: owner decisions on the non-goals
 
@@ -96,7 +137,7 @@ only with a concrete user need.
 
 | ID | Question | Lean |
 |----|----------|------|
-| D-1 | A connection cap (`--max-connections`)? | Yes if the proxy is ever exposed beyond loopback: small, and the README already tells people to use `ulimit`. Review input: count tunnels, not clients (a client can chain through the proxy to itself), and a stalled tunnel costs up to about 0.5 MiB per stalled direction, about 1 MiB if both stall. |
+| D-1 | A connection cap (`--max-connections`)? | Yes if the proxy is ever exposed beyond loopback: small, and the README already tells people to use `ulimit`. Review input: count tunnels, not clients (a client can chain through the proxy to itself), and a stalled tunnel costs up to about 0.5 MiB per stalled direction, about 1 MiB if both stall. Added 2026-12-02: plus about 4 to 13 MiB of kernel socket buffers per stalled tunnel on loopback, which `ulimit -n` does not limit; a self-chain keeps its descriptors after its client leaves while the far end stays open. |
 | D-2 | Throttle failed authentication attempts? | Only with D-1; a fixed delay on failure is the smallest version. |
 | D-3 | An opt-in switch that refuses targets on the proxy host's own loopback/private ranges? | Defer. Firewall rules do this today; revisit if real users trip over it. A narrower variant, refusing the proxy's own listening sockets, would stop self-chaining but not chains through a second instance or a forwarder. |
 | D-4 | `UDP ASSOCIATE`? | No. It changes what the project is ("exactly four things") and adds attack surface. |
@@ -105,7 +146,12 @@ only with a concrete user need.
 ## M3: release readiness
 
 - [x] **M3.1** `LICENSE` (M0.4: MIT). No `SECURITY.md`: owner decision 2026-10-15 (the repository is private).
-- [ ] **M3.2** `--version` and `CHANGELOG.md` are done (1.1.0). Left: the `v1.1.0` tag and a GitHub release of the
+- [ ] **M3.2** `--version` and `CHANGELOG.md` are done (2.0.0, renamed from the unreleased 1.1.0 on 2026-12-02). Before
+  the tag: read the logs of the Windows and 3.6 to 3.12 jobs, not only the tick, since the leak gate (and Git Bash on
+  Windows) ran only on 3.13/3.14 here; and decide whether one process should listen on both families again, as
+  1.0.0's `--host ''` did (glibc also accepts the undocumented `--host '*'` for that). `origin/packaging-pypi`
+  (9d5ff4b, 2026-10-17: `pyproject.toml` and a publishing workflow) is not merged; see below. Left, for
+  the owner: see CI green on the pushed commit, set the CHANGELOG date, push the `v2.0.0` tag, and make a GitHub release of the
   single file. `v1.0.0` already exists at cdb074b (2026-10-09) and is not moved. No PyPI package unless the owner wants
   one: it conflicts with "one file, nothing to install".
 
@@ -122,3 +168,8 @@ only with a concrete user need.
 | 2026-10-15 | Windows supported on Python 3.8+ (CI on windows-latest); macOS best effort. On Windows: `signal.signal()` handlers for SIGINT/SIGBREAK, Win32 connect errors mapped by `winerror`, UTF-8 credentials, and an own accept loop (`_listen`, `_accept_loop`) instead of `start_server()` because of CPython gh-93821 | Owner: Linux required, Windows welcome. Rejected: Windows 3.6/3.7 (512-socket `select()`), a listener watchdog that re-binds (a repeating client keeps it closed; port can be taken in the gap), SelectorEventLoop on Windows, a macOS CI job (10x minutes, no need) |
 | 2026-10-15 | Guard git in Claude Code with a PreToolUse hook rather than glob deny rules | Glob rules cannot parse git options; the hook's tests run in `make check` |
 | 2026-10-17 | MIT licence | Owner |
+| 2026-12-02 | Fast-forward `main` to `origin/release-1.1.0`, which had sat unmerged since 2026-10-17. The October decisions stand (MIT, no `SECURITY.md`, Windows supported) | Owner. That session's work on the old `main` (duplicate `--version`, CHANGELOG, licence and platform answers given without knowing the branch) is in `git stash`, and what was still needed was ported (M1.13 to M1.16) |
+| 2026-12-02 | An empty `--host` is a usage error | Owner, for G5: an unset variable must not open the proxy on every interface. Wildcards are spelled `0.0.0.0` / `::` |
+| 2026-12-02 | Options must be spelled out in full (`allow_abbrev=False`) | Owner: the command line is a semver interface, and an abbreviation that works today breaks when a new option shares its prefix |
+| 2026-12-02 | Keep semantic versioning; the next release is 2.0.0, not 1.1.0 | Owner: refusing an empty `--host` breaks what 1.0.0 documented (`--host ''` listens on both) |
+| 2026-12-02 | `make strict`, CI and `compat-runner` fail on "Exception ignored" | Tooling review: `-W error` cannot fail a warning raised in a finalizer, so leaks passed silently |

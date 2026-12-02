@@ -15,6 +15,7 @@ import hmac
 import io
 import itertools
 import os
+import random
 import socket
 import sys
 import time
@@ -1526,6 +1527,86 @@ class ParseArgsTests(unittest.TestCase):
                 code, _ = self.parse_fails(*argv)
                 self.assertEqual(code, 2)
 
+    def test_abbreviated_options_are_usage_errors(self):
+        """Long options are not abbreviable: --verb, --po 9050, --ho ::1, --au, --v ... exit 2 as unrecognised."""
+        for argv in (["--v"], ["--ve"], ["--ver"], ["--verb"], ["--verbos"], ["--vers"],
+                     ["--po", "9050"], ["--po=9050"], ["--ho", "::1"], ["--ho=::1"], ["--h"], ["--au"],
+                     ["--ho", "::1", "--po", "9050", "--verb"]):
+            with self.subTest(argv=argv):
+                code, stderr = self.parse_fails(*argv)
+                self.assertEqual(code, 2)
+                self.assertIn("unrecognized arguments", stderr)
+                self.assertIn(argv[0].split("=")[0], stderr.split("error:", 1)[-1])
+                self.assertNotIn("ambiguous", stderr)
+
+    def test_abbreviated_auth_does_not_start_an_open_proxy(self):
+        """--au with credentials set is an error too, not a silent --auth (nor a silent open proxy)."""
+        code, stderr = self.parse_fails("--au", SOCKS5_USER="alice", SOCKS5_PASS="s3cret")
+        self.assertEqual(code, 2)
+        self.assertIn("unrecognized arguments: --au", stderr)  # the usage line has --auth in it anyway
+
+    def test_full_option_names_and_help_still_work(self):
+        """With abbreviations gone, --host/--port/--verbose/--auth/--version/--help are accepted in full."""
+        args = self.parse("--host", "::1", "--port", "9050", "--verbose", "--auth",
+                          SOCKS5_USER="alice", SOCKS5_PASS="s3cret")
+        self.assertEqual((args.host, args.port, args.verbose, args.auth), ("::1", 9050, True, True))
+        self.assertEqual(self.parse("--host=::1", "--port=9050").port, 9050)
+        for flag in ("-h", "--help", "--version"):
+            with self.subTest(flag=flag):
+                with environ(COLUMNS="200"), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    with self.assertRaises(SystemExit) as caught:
+                        proxy._parse_args([flag])
+                self.assertEqual(caught.exception.code, 0)
+                self.assertNotEqual(stdout.getvalue(), "")
+
+    def assert_empty_host_refused(self, *argv, **env):
+        """_parse_args() exits 2 with an error that is about --host and names both wildcards."""
+        code, stderr = self.parse_fails(*argv, **env)
+        self.assertEqual(code, 2)
+        message = stderr.split("error:", 1)[-1]  # not the usage line, which lists --host for every error
+        self.assertIn("--host", message)
+        self.assertIn("0.0.0.0", message)
+        self.assertIn("::", message)
+        self.assertNotIn("s3cret", stderr)
+
+    def test_empty_host_is_a_usage_error(self):
+        """--host '' / --host= / --host "" exit 2 and say the wildcards are 0.0.0.0 and ::, not '' (G5)."""
+        for argv in (["--host", ""], ["--host="], ["--host", "", "--port", "0"], ["--verbose", "--host", ""]):
+            with self.subTest(argv=argv):
+                self.assert_empty_host_refused(*argv)
+
+    def test_empty_host_is_a_usage_error_with_authentication_too(self):
+        """An empty --host is refused with --auth and credentials set as well (no wildcard bind by accident)."""
+        credentials = {"SOCKS5_USER": "alice", "SOCKS5_PASS": "s3cret"}
+        self.assert_empty_host_refused("--auth", "--host", "", **credentials)
+        self.assert_empty_host_refused("--host=", "--auth", **credentials)
+
+    def test_empty_host_does_not_get_past_the_credential_checks(self):
+        """--host '' with credentials but without --auth, or --auth without credentials, is still exit 2."""
+        for argv, env in ((["--host", ""], {"SOCKS5_USER": "alice", "SOCKS5_PASS": "s3cret"}),
+                          (["--auth", "--host", ""], {})):
+            with self.subTest(argv=argv):
+                code, _ = self.parse_fails(*argv, **env)
+                self.assertEqual(code, 2)
+
+    def test_version_wins_over_an_empty_host(self):
+        """--host '' --version exits 0 with the version line: argparse's --version comes before the check."""
+        stdout = io.StringIO()
+        with environ(COLUMNS="200"), contextlib.redirect_stdout(stdout):
+            with self.assertRaises(SystemExit) as caught:
+                proxy._parse_args(["--host", "", "--version"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertEqual(stdout.getvalue(), "proxy.py %s\n" % proxy.__version__)
+
+    def test_wildcard_hosts_are_still_valid(self):
+        """--host 0.0.0.0 and --host :: (the spelled-out wildcards) are accepted, with and without --auth."""
+        for host in ("0.0.0.0", "::"):
+            with self.subTest(host=host):
+                self.assertEqual(self.parse("--host", host).host, host)
+                self.assertEqual(self.parse("--host=" + host).host, host)
+                args = self.parse("--host", host, "--auth", SOCKS5_USER="alice", SOCKS5_PASS="s3cret")
+                self.assertEqual(args.host, host)
+
     def test_help_lists_the_options_and_defaults(self):
         """--help exits 0 and documents every option with its default; prog is proxy.py (also for stdin runs)."""
         stdout = io.StringIO()
@@ -1617,7 +1698,9 @@ class ParseArgsTests(unittest.TestCase):
                           (["--version", "--auth"], {})):
             with self.subTest(argv=argv, env=sorted(env)):
                 stdout, stderr = io.StringIO(), io.StringIO()
-                with environ(**env), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                # argparse wraps the line at the width of the terminal (COLUMNS): pin it
+                with environ(COLUMNS="200", **env), contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(stderr):
                     with self.assertRaises(SystemExit) as caught:
                         proxy._parse_args(argv)
                 self.assertEqual(caught.exception.code, 0)
@@ -1691,6 +1774,31 @@ class HelperTests(unittest.TestCase):
                      "2001:db8::1", "localhost", "not-an-ip", ""):
             with self.subTest(host=host):
                 self.assertFalse(proxy._is_loopback(host))
+
+    def test_loggable_escapes_every_non_ascii_character_and_the_backslash(self):
+        """_loggable() gives printable ASCII only, and decoding the escapes gives the text back (U+0080..U+10FFFF)."""
+        rng = random.Random(20261202)
+        samples = [chr(code) for code in range(0x80, 0x100)]
+        samples += [chr(code) for code in (rng.randrange(0x100, 0x110000) for _ in range(2000))
+                    if not 0xD800 <= code <= 0xDFFF]
+        samples += [u"\u0100", u"\ud7ff", u"\ue000", u"\uffff", u"\U00010000", u"\U0010ffff"]  # range edges
+        for char in samples:
+            text = u"a" + char + u"b"  # in the middle of a name, as in a real host name
+            escaped = proxy._loggable(text)
+            if not all(0x20 <= ord(c) <= 0x7E for c in escaped):
+                self.fail("U+%04X is not escaped to printable ASCII: %r" % (ord(char), escaped))
+            if escaped.encode("ascii").decode("unicode_escape") != text:
+                self.fail("U+%04X does not round-trip: %r" % (ord(char), escaped))
+
+    def test_loggable_doubles_a_backslash_and_keeps_plain_ascii(self):
+        """A backslash is written as two (a name cannot imitate an escape); printable ASCII stays as it is."""
+        self.assertEqual(proxy._loggable(u"a\\b"), u"a\\\\b")
+        self.assertEqual(proxy._loggable(u"\\u00e9"), u"\\\\u00e9")  # the five characters \u00e9, not an e-acute
+        self.assertEqual(proxy._loggable(u"example.com:80 [::1]"), u"example.com:80 [::1]")
+        text = u"back\\slash \u00e9 \u2028 \u202e \u0085 \ufffd \u4e2d\U0001f600 end"
+        escaped = proxy._loggable(text)
+        self.assertTrue(all(0x20 <= ord(c) <= 0x7E for c in escaped), escaped)
+        self.assertEqual(escaped.encode("ascii").decode("unicode_escape"), text)
 
     def test_fmt_addr(self):
         """Log addresses: host:port, IPv6 in brackets, and '?' when there is none."""

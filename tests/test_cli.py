@@ -514,6 +514,12 @@ class BindTests(CliTestCase):
 class VersionTests(CliTestCase):
     """--version prints "proxy.py <version>" to stdout and exits 0 without starting anything."""
 
+    def start_version(self, *args, **kwargs):
+        """The proxy with a terminal wide enough that argparse never wraps the version line, wherever
+        the suite runs (it takes the width from COLUMNS: at 12 it prints "proxy.py\\n2.0.0")."""
+        kwargs.setdefault("env", child_env(COLUMNS="200"))
+        return self.start_proxy(*args, **kwargs)
+
     def assert_version(self, proc):
         status, out, err = proc.wait_exit()
         self.assertEqual((status, lines(out), err), (0, "proxy.py %s\n" % proxy_module.__version__, b""))
@@ -521,26 +527,26 @@ class VersionTests(CliTestCase):
     def test_version_is_printed_to_stdout_and_exits_0(self):
         """CLI: --version prints 'proxy.py <__version__>' on stdout, nothing on stderr, exit status 0."""
         self.assertRegex(proxy_module.__version__, r"^\d+\.\d+\.\d+$")
-        self.assert_version(self.start_proxy("--version"))
+        self.assert_version(self.start_version("--version"))
 
     def test_version_returns_at_once_and_nothing_listens(self):
         """CLI: --version with --port N exits by itself and never opens the port."""
         port = free_port()
-        proc = self.start_proxy("--port", str(port), "--version")
+        proc = self.start_version("--port", str(port), "--version")
         self.assert_version(proc)
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", port), timeout=2).close()
 
     def test_version_wins_over_the_credential_checks(self):
         """CLI: --version exits 0 even where the same line without it is a usage error (status 2)."""
-        self.assert_version(self.start_proxy("--auth", "--version"))  # no SOCKS5_USER/SOCKS5_PASS
-        self.assert_version(self.start_proxy(
-            "--version", env=child_env(SOCKS5_USER="alice", SOCKS5_PASS="secret")))  # credentials without --auth
+        self.assert_version(self.start_version("--auth", "--version"))  # no SOCKS5_USER/SOCKS5_PASS
+        self.assert_version(self.start_version(
+            "--version", env=child_env(SOCKS5_USER="alice", SOCKS5_PASS="secret", COLUMNS="200")))  # no --auth
 
     def test_version_from_stdin_says_proxy_py(self):
         """CLI: 'python - --version < proxy.py' prints the same line (the program name is not '-')."""
         with open(PROXY_PY, "rb") as script:
-            proc = self.start_proxy("--version", script="-", stdin=script)
+            proc = self.start_version("--version", script="-", stdin=script)
             self.assert_version(proc)
 
 
@@ -622,6 +628,28 @@ class UsageErrorTests(CliTestCase):
     def test_unknown_option(self):
         """CLI: an unknown option is a usage error, exit status 2."""
         self.assertIn("--frobnicate", self.usage_error("--frobnicate"))
+
+    def test_abbreviated_option_is_not_accepted(self):
+        """CLI: --po N is an unrecognised argument (exit status 2, nothing listens), not an alias of --port."""
+        port = free_port()
+        err = self.usage_error("--po", str(port))
+        self.assertIn("unrecognized arguments: --po %d" % port, err)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+
+    def test_empty_host_is_a_usage_error(self):
+        """CLI: --host '' and --host= exit 2 naming --host and the wildcards 0.0.0.0 and ::; nothing listens."""
+        port = free_port()
+        for host_args in (("--host", ""), ("--host=",)):
+            with self.subTest(host_args=host_args):
+                err = self.usage_error(*host_args + ("--port", str(port)))
+                message = err.split("error:", 1)[-1]  # the usage line names --host for every error
+                for expected in ("--host", "0.0.0.0", "::"):
+                    self.assertIn(expected, message)
+                with self.assertRaises(OSError):
+                    socket.create_connection(("127.0.0.1", port), timeout=2).close()
+                with self.assertRaises(OSError):
+                    socket.create_connection(("::1", port), timeout=2).close()
 
     def test_auth_without_credentials_in_environment(self):
         """CLI: --auth without SOCKS5_USER/SOCKS5_PASS refuses to start instead of running open."""

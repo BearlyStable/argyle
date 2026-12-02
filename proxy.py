@@ -48,7 +48,7 @@ import socket
 import sys
 import warnings
 
-__version__ = "1.1.0"
+__version__ = "2.0.0"
 
 log = logging.getLogger("socks5")
 
@@ -691,6 +691,7 @@ def _env_bytes(text):
 def _parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="proxy.py", description="Minimal SOCKS5 (RFC 1928) CONNECT proxy.",
+        allow_abbrev=False,
         epilog="Silent by default. --auth reads the credentials from the environment "
                "variables SOCKS5_USER and SOCKS5_PASS so they are not part of the command line.")
     parser.add_argument("--host", default=DEFAULT_HOST,
@@ -703,6 +704,10 @@ def _parse_args(argv):
                         help="require RFC 1929 username/password authentication (default: off)")
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     args = parser.parse_args(argv)
+    if args.host == "":
+        # An empty string binds every interface, which an unset shell variable would do unnoticed.
+        parser.error("--host must not be empty: use 0.0.0.0 for every IPv4 interface "
+                     "or :: for every IPv6 interface")
     args.credentials = None
     user, password = os.environ.get("SOCKS5_USER"), os.environ.get("SOCKS5_PASS")
     if args.auth:

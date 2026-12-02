@@ -40,7 +40,8 @@ Do not break these without an explicit owner decision recorded in `ROADMAP.md` (
    `UDP ASSOCIATE`, GSSAPI, ACLs, rate limits and connection caps are listed in the README as deliberately
    not implemented: adding any of them is a roadmap decision, not a drive-by change. Never add tunnelling,
    obfuscation or evasion features.
-6. **Safe defaults.** Listens on loopback; `--auth` needs `SOCKS5_USER`/`SOCKS5_PASS` from the environment
+6. **Safe defaults.** Listens on loopback, and an empty `--host` is a usage error (an unset shell variable must not
+   open the proxy on every interface); `--auth` needs `SOCKS5_USER`/`SOCKS5_PASS` from the environment
    and the reverse (credentials without `--auth`) is a usage error. Never log or echo credentials.
 7. **Tests use loopback only.** No Internet, no third-party test packages, no `AsyncMock`/`IsolatedAsyncioTestCase`.
 
@@ -55,14 +56,19 @@ Do not break these without an explicit owner decision recorded in `ROADMAP.md` (
   using `start_server()`, whose Proactor accept path closes the listener after one failed accept (CPython gh-93821).
   Both are Windows-only on purpose; the `_own_accept` attribute lets tests run the accept loop on Linux.
 - Timeouts are module constants and constructor arguments, not command-line flags.
+- `_parse_args` uses `allow_abbrev=False`: options must be spelled out in full (`--verb` is a usage error), so a new
+  option can never change what an existing command line means. `Socks5Server(host="")` still binds every interface;
+  only the command line refuses an empty host.
 - `README.md` contains numbers (test counts per module, timings, constants). They must change with the code
   they describe; `docs-keeper` recomputes them.
 
 ## Working here
 
-- Read `ROADMAP.md` first; take the next open item, or the one the owner names.
+- Read `ROADMAP.md` first; take the next open item, or the one the owner names. Check `git branch -a` too: the 1.1.0
+  work sat unmerged on `origin/release-1.1.0` for six weeks while `main`'s roadmap still looked unfinished.
 - Definition of done: `make strict` passes; a bug fix has a test that fails without the fix; README/ROADMAP
-  updated; for anything that changes behaviour, a `/challenge` pass came back without unanswered blockers.
+  updated, and `CHANGELOG.md` for anything a user notices; for anything that changes behaviour, a `/challenge` pass came
+  back without unanswered blockers.
 - Use the team (`docs/TEAM.md`): `architect` designs, `test-engineer` writes tests from the spec, `implementer`
   edits `proxy.py`, `security-auditor` / `rfc-conformance` review, `devils-advocate` attacks plans and diffs,
   `compat-runner` verifies, `docs-keeper` syncs the docs. Skills: `/next`, `/verify`, `/challenge`, `/ship`.

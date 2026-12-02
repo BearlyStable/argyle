@@ -28,19 +28,22 @@ python3 proxy.py --verbose                        # log to stderr
 # everything after "-" is passed to the program as its arguments:
 python3 - --port 1080 < proxy.py
 
-python3 proxy.py --version                        # prints "proxy.py 1.1.0"
+python3 proxy.py --version                        # prints "proxy.py 2.0.0"
 ```
 
 | Option      | Default     | Meaning                                                              |
 |-------------|-------------|----------------------------------------------------------------------|
-| `--host`    | `127.0.0.1` | Address to listen on. The default is loopback only. `0.0.0.0` is every IPv4 interface, `::` every IPv6 interface (IPv6 only, that is how asyncio binds it); `--host ''` listens on both. |
+| `--host`    | `127.0.0.1` | Address to listen on. The default is loopback only. `0.0.0.0` is every IPv4 interface, `::` every IPv6 interface (IPv6 only, that is how asyncio binds it). An empty `--host` is a usage error (exit 2): with `--host "$BIND_ADDR"` and the variable unset, the proxy would otherwise listen open on every interface. One process listens on one family's wildcard; for both, run two on the same port. |
 | `--port`    | `1080`      | TCP port to listen on (`0` = pick a free port; visible with `--verbose`). |
 | `--verbose` | off         | Log connections, failures and diagnostics to stderr.                 |
 | `--auth`    | off         | Require RFC 1929 username/password authentication (see below).       |
-| `--version` |             | Print `proxy.py 1.1.0` and exit.                                     |
+| `--version` |             | Print `proxy.py 2.0.0` and exit.                                     |
 
-With `--host ''` or a name with several addresses (such as `localhost`) and `--port 0`, each listening socket gets its
-own free port; `--verbose` shows them.
+With a name that has several addresses (such as `localhost`) and `--port 0`, each listening socket gets its own free
+port; `--verbose` shows them.
+
+Options must be spelled out in full: `--verb` or `--po 9050` is a usage error, not an abbreviation, so a later option
+can never change what an existing command line means.
 
 Stop it with Ctrl-C or `SIGTERM` (Ctrl-C or Ctrl-Break on Windows); it stops listening, cancels every connection and
 exits with status 0.
@@ -201,21 +204,28 @@ backslash is doubled, so a name cannot imitate an escape, and the error text of 
   Tools that send a request, shut down their sending side and then wait for the answer (for example
   `nc -N host port`) therefore receive the complete response. A connection that stays half-open, for example
   a client that has gone away while the target stays silent, is held until the idle timeout reaps it.
-* A **reset or error** on either side tears down both sides immediately.
+* A **reset or error** on either side tears down both sides as soon as the proxy sees it. A side it has stopped
+  reading from because the other side is not keeping up (backpressure, below) is not watched meanwhile: its reset is
+  seen when the proxy next writes to it or reads from it again, at the latest when the idle timeout reaps the tunnel.
 * Every socket is closed on every path. Data still buffered for a peer that has stopped reading
   is dropped 5 seconds after the close (`CLOSE_GRACE`) so such a peer cannot hold a file descriptor forever.
 * A relayed connection holds two file descriptors. With the common default limit of 1024 per process that is
   roughly 500 concurrent tunnels; raise it with `ulimit -n` if you need more. There is no cap of its own.
-  If the process does run out of descriptors, `accept()` fails with `EMFILE`: asyncio pauses accepting and retries
-  every second, waiting connections queue in the kernel, and the proxy serves again by itself as soon as
-  descriptors are free (a regression test pins this). With `--verbose`, asyncio logs a traceback for every failed
-  accept (with a limit of 64 descriptors and 150 waiting clients: about 7,000 to 8,000 tracebacks, over 40,000 lines,
-  in 20 s on Python 3.8 and 3.13), so do not run `--verbose` on an exhausted proxy whose
-  stderr you cannot afford to flood; without `--verbose` nothing is printed.
+  If the process does run out of descriptors, `accept()` fails with `EMFILE`: asyncio stops watching the listener and
+  tries again a second later, waiting connections queue in the kernel, and the proxy serves again by itself as soon as
+  descriptors are free (a regression test pins this), though connections abandoned in the queue are accepted first
+  (with one free descriptor and about 55 of them ahead, a new client waited 28 s). asyncio's accept loop does not stop at the first `EMFILE`,
+  though: one wake-up makes up to 101 attempts (Python 3.13 and 3.14) and every failure schedules its own retry, so the attempts per second
+  grow the longer the exhaustion lasts (in silent mode the proxy still used only about 1 to 3% of one CPU over two minutes). With `--verbose`, asyncio logs a
+  traceback for every failed accept (with a limit of 64 descriptors and 150 waiting clients: about 7,000 to 8,000
+  tracebacks, over 40,000 lines, in 20 s on Python 3.8 and 3.13; the rate keeps growing in a longer run), so do not
+  run `--verbose` on an exhausted proxy whose stderr you cannot afford to flood, and never with stderr going to a pipe
+  that nobody reads: once the pipe is full, logging blocks the whole proxy. Without `--verbose` nothing is printed.
 * The timeouts are module constants and constructor arguments of `Socks5Server`
   (`handshake_timeout`, `connect_timeout`, `idle_timeout`). They are deliberately not command-line options.
 * Memory per connection is bounded: data is copied in 64 KiB chunks and every write is followed by
-  `drain()`, so a fast sender cannot make the proxy buffer more than the slow receiver accepts.
+  `drain()`, so a fast sender cannot make the proxy buffer without limit: a stalled direction holds at most about
+  0.5 MiB in the proxy (see "Known limits"), plus what the kernel buffers on its sockets.
 
 ## Verbose logging
 
@@ -238,15 +248,15 @@ The suite uses only `unittest` (no pytest, no third-party packages). Run everyth
 
 | Module                     | Tests | What it covers |
 |----------------------------|------:|----------------|
-| `tests/test_protocol.py`   |   126 | **Unit tests** with fake readers/writers: reply encoding; greeting and method selection; RFC 1929; requests for IPv4, IPv6 and domain names; malformed, truncated (every prefix of a valid request) and partial input; unsupported commands and address types; the exception-to-`REP` mapping; candidate ranking and time budget of `connect_upstream`; `close_writer`; argument parsing, `--version`, and the Windows-only parts that can be checked anywhere (Win32 connect error codes, UTF-8 credentials). |
+| `tests/test_protocol.py`   |   136 | **Unit tests** with fake readers/writers: reply encoding; greeting and method selection; RFC 1929; requests for IPv4, IPv6 and domain names; malformed, truncated (every prefix of a valid request) and partial input; unsupported commands and address types; the exception-to-`REP` mapping; candidate ranking and time budget of `connect_upstream`; `close_writer`; argument parsing (full option names only, an empty `--host` refused), `--version`, the log escaping of every non-ASCII character, and the Windows-only parts that can be checked anywhere (Win32 connect error codes, UTF-8 credentials). |
 | `tests/test_integration.py`|    96 | **Integration tests** on ephemeral loopback ports with real asyncio sockets: successful connect (IPv4, IPv6, `localhost` fallback), refused and unreachable targets, unsupported command / address type, bidirectional forwarding and a 4 MiB echo, half-close both ways, fragmented and pipelined handshakes, handshake and idle timeouts, client and target disconnects (graceful and reset), shutdown, authentication, 60 concurrent clients, logging. Nine of its classes run a second time through the accept path the platform does not use by default (on Linux: the Windows accept loop), so its 45 test methods make 96 tests. |
-| `tests/test_cli.py`        |    32 | The real program as a **subprocess**: silent by default (exact empty stdout and stderr, also with `-X dev -W default`), `--verbose`, defaults and bind address, `python - < proxy.py`, startup failure exit status, usage errors, `--auth` end to end, signals, `--version`. Runs on Windows too, stopping the proxy with Ctrl-Break; the few tests that need POSIX signals or `/proc` skip there. |
+| `tests/test_cli.py`        |    34 | The real program as a **subprocess**: silent by default (exact empty stdout and stderr, also with `-X dev -W default`), `--verbose`, defaults and bind address, `python - < proxy.py`, startup failure exit status, usage errors (including an abbreviated option and an empty `--host`, with nothing listening), `--auth` end to end, signals, `--version`. Runs on Windows too, stopping the proxy with Ctrl-Break; the few tests that need POSIX signals or `/proc` skip there. |
 | `tests/test_hardening.py`  |    39 | Regression tests for problems found in review: shutdown when tasks swallow cancellations, the connect budget shared between addresses, IP literals with a saturated resolver pool, a real blackholed first address, backpressure (a sender is stalled when the target does not read), byte counters in the log, hostile Unicode in host names escaped in the log, silent startup errors, non-ASCII credentials, and the exit path (repeated and late signals, a resolver thread that never returns), and descriptor exhaustion (a proxy limited to 40 descriptors runs out of them, and must serve again by itself once the clients leave; Linux only), and the Windows signal fallback (`signal.signal()` handlers when the loop has none; run on Linux too). |
 | `tests/test_compat.py`     |    10 | Static guards for the Python 3.6 requirement (grammar check, banned newer asyncio names, no cancellation-swallowing `except` in coroutines), standard library only in `proxy.py` and in the tests, no `AsyncMock`/`IsolatedAsyncioTestCase`, a pure-ASCII `proxy.py`, and a check that the guards themselves can fail. |
 | `tests/test_fuzz.py`       |    10 | **Seeded, deterministic fuzzing** of `negotiate()`, `read_request()` (including the RFC 1929 sub-negotiation) and `encode_reply()`: arbitrary and mutated bytes only ever produce `ProtocolError` or `IncompleteReadError`, replies are well-formed, valid messages round-trip, and trailing bytes stay unread. |
 | `tests/test_accept.py`     |    18 | The proxy's **own accept loop** (the default on Windows, forced on every platform here): failed accepts never close the listener, a client that went away never pauses it, out-of-resources errors wait 1 s, unexpected errors are paced so nothing spins, `stop()` frees every port, one socket per address family, bind conflicts, accepted sockets nobody owns are closed, the client's address survives a transport that cannot tell it. On Windows only: the real gh-93821 reset race. |
 
-All 331 tests use nothing but loopback: no Internet access. Failure modes that cannot be
+All 343 tests use nothing but loopback: no Internet access. Failure modes that cannot be
 produced reliably on loopback (`ENETUNREACH`, `EHOSTUNREACH`, timeouts) are injected at the boundary of the
 real code path (`socket.getaddrinfo` / `asyncio.open_connection`). A few tests skip themselves where the platform
 cannot support them (no IPv6 loopback, Linux-only behaviour such as a full accept queue as a blackhole, and on
@@ -256,7 +266,7 @@ Timing-based tests use short timeouts (fractions of a second up to a few seconds
 ```bash
 python3 -m unittest discover -s tests -t . -v                # everything (about 2 minutes on a small Linux VM, 3 in strict mode)
 python3 -m unittest tests.test_protocol                      # just one module
-python3 -X dev -W error -m unittest discover -s tests -t .   # strict: any ResourceWarning becomes an error
+python3 -X dev -W error -m unittest discover -s tests -t .   # strict mode (make strict also fails on leaks, see below)
 ```
 
 The base class fails a test if anything logged at `ERROR` level (an unexpected exception inside the proxy would
@@ -268,13 +278,21 @@ Python 3.6 is checked by running the real suite on a real 3.6 interpreter. With 
 docker run --rm -v "$PWD":/w:ro -w /w python:3.6-slim python -m unittest discover -s tests -t . -v
 ```
 
-A GitHub Actions workflow (`.github/workflows/tests.yml`) runs the suite for every push and pull request on
-Python 3.6 to 3.14: the end-of-life versions (3.6 to 3.10) in the official `python:X-slim` containers, like the
-command above, and 3.11 to 3.14 with `actions/setup-python`. From 3.7 on it runs in the strict `-X dev -W error` mode.
+A GitHub Actions workflow (`.github/workflows/tests.yml`) runs the suite for every push and pull request: on Linux
+with Python 3.6 to 3.15 (the end-of-life versions 3.6 to 3.10 in the official `python:X-slim` containers, like the
+command above, the others with `actions/setup-python`) and on Windows with 3.8, 3.11, 3.14 and 3.15. From 3.7 on it
+runs in the strict `-X dev -W error` mode. Like `make strict`, every job also fails when the output contains
+"Exception ignored": a warning raised in a finalizer (an unclosed socket found by the garbage collector, a coroutine
+never awaited) is printed that way, and `-W error` alone cannot turn it into a failure. A pushed `v*` tag must match
+`--version`.
 
-The full suite was run and passed on CPython 3.6.15, 3.7.17, 3.8.20, 3.9.25, 3.10.22, 3.11.15, 3.12.15, 3.13.14 and
-3.14.7 (also on 3.6 with IPv6 disabled, where the IPv6 tests skip). To look for timing flakiness it was also run six times at once next to twelve
-busy loops on six cores; all six runs passed.
+Recorded runs, newest first:
+
+* 2026-12-02: `make strict` on CPython 3.13.15 and 3.14.10 (Linux, arm64), with the changes of that day.
+* 2026-10-15: the full suite at commit 42d0a04 on CPython 3.6.15, 3.7.12, 3.8.20 to 3.14.8 and 3.15.0: all passed except one
+  load-sensitive concurrency test on four versions, since fixed (ROADMAP.md, G4 and M0.7).
+* 2026-10-01: CPython 3.6.15 to 3.14.7, also 3.6 with IPv6 disabled (the IPv6 tests skip), and six runs at once
+  next to twelve busy loops on six cores, to look for timing flakiness; all passed.
 
 ## Architecture and design decisions
 
@@ -387,21 +405,25 @@ Version differences that are handled explicitly rather than assumed away:
 ### Known limits
 
 Found in a security review (2026-10-14); the figures were measured on Python 3.13. None has a complete fix with the
-standard library alone. A connection cap and a refusal to connect to the proxy itself, open decisions D-1 and D-3 in
-ROADMAP.md, would soften the first and the last. Fine for the intended use, relevant if you expose the proxy beyond a
+standard library alone. A connection cap and a refusal to connect to the proxy itself would soften the first and the
+last; both were considered and left out (ROADMAP.md, M2: D-1 and D-3). Fine for the intended use, relevant if you expose the proxy beyond a
 network you trust (use `--auth`, a firewall and `ulimit`).
 
 * **A client can chain through the proxy to itself.** `CONNECT` to the proxy's own listening address works, so one
   client connection can stack layers of it. Each layer costs two descriptors and another copy of every byte
   through the one event loop (100 layers held about 200 descriptors, and a 4 MiB transfer took 9 s of CPU instead of 0.15 s).
-  Everything is released when the client leaves.
+  Everything is released when the client leaves and the far end closes. If the far end stays open and silent, the
+  layers stay until the idle timeout reaps them (40 layers held 80 descriptors after their client had gone).
 * **Name lookups share one fixed thread pool** (asyncio's default executor: min(32, CPUs + 4) threads on Python 3.8 and
-  later, five per CPU on 3.6 and 3.7). Clients that send names whose lookup hangs can keep every thread busy, and
+  later, counting only the CPUs the process may use from 3.13 on; five per CPU on 3.6 and 3.7). Clients that send names whose lookup hangs can keep every thread busy, and
   then other names fail with `REP 06` after the 10 s connect budget. IP literals are not affected.
 * **A stalled tunnel holds up to about 0.5 MiB of user-space memory per stalled direction, about 1 MiB if both
   stall**, not the 64 KiB of one chunk: asyncio pauses reading only once a stream buffer holds more than twice the
   64 KiB limit, a single read can add 256 KiB to it, and the write buffer takes up to about 128 KiB more. Memory is
-  still bounded, but with `ulimit -n 65536` a flood of stalled tunnels can mean gigabytes.
+  still bounded, but with `ulimit -n 65536` a flood of stalled tunnels can mean gigabytes. The kernel's socket
+  buffers come on top and are larger: on loopback a stalled tunnel held about 4 to 13 MiB in the kernel (Linux 6.18,
+  2026-12-02; the figure depends on the kernel's TCP buffer settings), and after the proxy has closed such a socket its queued data can stay in the kernel while
+  the connection drains. `ulimit -n` does not limit that memory; the kernel's TCP limits (`net.ipv4.tcp_mem`) do.
 
 ### Not implemented (deliberately)
 
