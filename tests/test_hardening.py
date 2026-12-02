@@ -579,7 +579,11 @@ class StartupErrorTests(unittest.TestCase):
 
     def test_unresolvable_host_exits_1_silently(self):
         """A --host that cannot be resolved is a silent startup failure."""
-        status, out, err = run_proxy(["--host", "300.300.300.300", "--port", "0"])
+        # glibc's getaddrinfo() rejects a scope on an IPv6 address that is not link-local with EAI_NONAME, without
+        # asking anyone. A name such as 300.300.300.300 goes to the DNS server instead: a query that leaves the
+        # machine (constraint 7), and with a nameserver that does not answer it takes 20 s or more, longer than
+        # run_proxy() waits.
+        status, out, err = run_proxy(["--host", "::1%nosuchif0", "--port", "0"])
         self.assertEqual((status, out, err), (1, b"", b""))
 
     def test_startup_error_is_explained_with_verbose(self):
