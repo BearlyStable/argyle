@@ -45,6 +45,9 @@ review found G5 false for an empty `--host`, a test that needed DNS, and a gap i
 Because the empty `--host` change breaks what 1.0.0 documented, the release is 2.0.0. Open: the release (M3.2) and
 the Linux `EMFILE` retries (M1.17).
 
+Update (2026-12-13): 2.0.0 is released (M3.2). The leak gate's first Windows run found two leaks (M1.18); one of
+them made Windows require Python 3.10. Open: the Linux `EMFILE` retries (M1.17) and minor tooling gaps (M0.8).
+
 ## M0: verify and tidy (do first)
 
 - [x] **M0.1** CI is green on GitHub: run 38555764046 at 42d0a04 (2026-10-14), all nine jobs (3.6 to 3.14) ran the
@@ -159,13 +162,14 @@ only with a concrete user need.
 ## M3: release readiness
 
 - [x] **M3.1** `LICENSE` (M0.4: MIT). No `SECURITY.md`: owner decision 2026-10-15 (the repository is private).
-- [ ] **M3.2** `--version` and `CHANGELOG.md` are done (2.0.0, renamed from the unreleased 1.1.0 on 2026-12-02). Before
+- [x] **M3.2** `--version` and `CHANGELOG.md` are done (2.0.0, renamed from the unreleased 1.1.0 on 2026-12-02). Before
   the tag: read the logs of the Windows and 3.6 to 3.12 jobs, not only the tick (done 2026-12-13: the leak gate's first
   Windows run found M1.18; all 14 jobs green on 8088b1b, logs read); and decide whether one process should listen on
   both families again, as 1.0.0's `--host ''` did (decided 2026-12-13: no, see Decisions). `origin/packaging-pypi`
-  (9d5ff4b, 2026-10-17: `pyproject.toml` and a publishing workflow) is not merged; see below. Left, for
-  the owner: see CI green on the pushed commit, set the CHANGELOG date (2026-12-13), push the `v2.0.0` tag, and make a
-  GitHub release of the single file. `v1.0.0` already exists at cdb074b (2026-10-09) and is not moved. No PyPI package unless the owner wants
+  (9d5ff4b, 2026-10-17: `pyproject.toml` and a publishing workflow) is not merged (left so by the owner on 2026-12-13); see below.
+  Done 2026-12-13: CI green on f9ff813 (run 49121522065, every log read), CHANGELOG dated, annotated tag `v2.0.0` on
+  f9ff813 (tag run 49122357312: all 15 jobs green, including "Tag matches --version"), and the GitHub release
+  "proxy.py 2.0.0" with `proxy.py` and `proxy.py.sha256` (downloaded again and checked against the tag). `v1.0.0` already exists at cdb074b (2026-10-09) and is not moved. No PyPI package unless the owner wants
   one: it conflicts with "one file, nothing to install".
 
 ## Decisions
