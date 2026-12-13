@@ -3,10 +3,10 @@
 All notable changes to `proxy.py`. Versions follow [semantic versioning](https://semver.org/); the version is in
 `proxy.py` itself (`python3 proxy.py --version`), and each release is a `vX.Y.Z` tag on the commit that sets it.
 
-## 2.0.0 (unreleased)
+## 2.0.0 (2026-12-13)
 
 Prepared as 1.1.0 in October and never released. Renamed to 2.0.0 on 2026-12-02 because it now refuses an empty
-`--host`, which 1.0.0 documented. The date is set when the `v2.0.0` tag is made.
+`--host`, which 1.0.0 documented.
 
 ### Changed (incompatible)
 
