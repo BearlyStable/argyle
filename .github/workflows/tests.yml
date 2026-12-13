@@ -8,7 +8,7 @@
 # limited to 512 sockets by select(). A pushed v* tag must match what proxy.py --version prints.
 # -W error cannot fail a test for a warning raised in a finalizer (an unclosed socket found by the garbage
 # collector, a coroutine never awaited): Python prints "Exception ignored ..." and the run still passes, so every
-# job also fails on that line (bash runs with -o pipefail, so a failing suite still fails the step).
+# job runs the suite through tests/leakgate.py, which also fails on that line.
 name: tests
 
 on:
@@ -45,11 +45,8 @@ jobs:
       - name: Run the test suite
         shell: bash
         run: |
-          docker run --rm -v "$PWD":/w:ro -w /w python:${{ matrix.python }}-slim \
-            python ${{ matrix.flags }} -m unittest discover -s tests -t . -v 2>&1 | tee test.log
-          if grep -n "Exception ignored" test.log; then
-            echo "::error::something leaked outside a test (Exception ignored above)"; exit 1
-          fi
+          python3 tests/leakgate.py docker run --rm -v "$PWD":/w:ro -w /w python:${{ matrix.python }}-slim \
+            python ${{ matrix.flags }} -m unittest discover -s tests -t . -v
 
   supported:
     name: Python ${{ matrix.python }}
@@ -69,10 +66,7 @@ jobs:
       - name: Run the test suite
         shell: bash
         run: |
-          python -X dev -W error -m unittest discover -s tests -t . -v 2>&1 | tee test.log
-          if grep -n "Exception ignored" test.log; then
-            echo "::error::something leaked outside a test (Exception ignored above)"; exit 1
-          fi
+          python tests/leakgate.py python -X dev -W error -m unittest discover -s tests -t . -v
 
   windows:
     name: Python ${{ matrix.python }} (Windows)
@@ -92,10 +86,7 @@ jobs:
       - name: Run the test suite
         shell: bash
         run: |
-          python -X dev -W error -m unittest discover -s tests -t . -v 2>&1 | tee test.log
-          if grep -n "Exception ignored" test.log; then
-            echo "::error::something leaked outside a test (Exception ignored above)"; exit 1
-          fi
+          python tests/leakgate.py python -X dev -W error -m unittest discover -s tests -t . -v
 
   release-version:
     name: Tag matches --version

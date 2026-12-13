@@ -128,7 +128,8 @@ the Linux `EMFILE` retries (M1.17).
   `test_help_lists_the_options_and_defaults` (coloured usage); the "nothing listens" connects in the two new CLI
   usage-error tests run after the process has exited, so they cannot fail for their stated reason; with `-v`, CI
   would also match "Exception ignored" in the first line of a test docstring, `make strict` would not (one shared
-  gate script would remove the five copies of the gate).
+  gate script would remove the five copies of the gate: done, `tests/leakgate.py` is used by `make strict` and CI,
+  and `compat-runner` runs it; CI and `make strict` now match the same way; a `-v` docstring line with the phrase would still trip both).
 
 ## M2: owner decisions on the non-goals
 

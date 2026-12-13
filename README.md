@@ -255,8 +255,9 @@ The suite uses only `unittest` (no pytest, no third-party packages). Run everyth
 | `tests/test_compat.py`     |    10 | Static guards for the Python 3.6 requirement (grammar check, banned newer asyncio names, no cancellation-swallowing `except` in coroutines), standard library only in `proxy.py` and in the tests, no `AsyncMock`/`IsolatedAsyncioTestCase`, a pure-ASCII `proxy.py`, and a check that the guards themselves can fail. |
 | `tests/test_fuzz.py`       |    10 | **Seeded, deterministic fuzzing** of `negotiate()`, `read_request()` (including the RFC 1929 sub-negotiation) and `encode_reply()`: arbitrary and mutated bytes only ever produce `ProtocolError` or `IncompleteReadError`, replies are well-formed, valid messages round-trip, and trailing bytes stay unread. |
 | `tests/test_accept.py`     |    18 | The proxy's **own accept loop** (the default on Windows, forced on every platform here): failed accepts never close the listener, a client that went away never pauses it, out-of-resources errors wait 1 s, unexpected errors are paced so nothing spins, `stop()` frees every port, one socket per address family, bind conflicts, accepted sockets nobody owns are closed, the client's address survives a transport that cannot tell it. On Windows only: the real gh-93821 reset race. |
+| `tests/test_leakgate.py`   |     5 | `tests/leakgate.py`, the script `make strict` and CI run the suite through: it fails a run that printed "Exception ignored" and keeps the command's own exit status |
 
-All 343 tests use nothing but loopback: no Internet access. Failure modes that cannot be
+All 348 tests use nothing but loopback: no Internet access. Failure modes that cannot be
 produced reliably on loopback (`ENETUNREACH`, `EHOSTUNREACH`, timeouts) are injected at the boundary of the
 real code path (`socket.getaddrinfo` / `asyncio.open_connection`). A few tests skip themselves where the platform
 cannot support them (no IPv6 loopback, Linux-only behaviour such as a full accept queue as a blackhole, and on
@@ -281,7 +282,7 @@ docker run --rm -v "$PWD":/w:ro -w /w python:3.6-slim python -m unittest discove
 A GitHub Actions workflow (`.github/workflows/tests.yml`) runs the suite for every push and pull request: on Linux
 with Python 3.6 to 3.15 (the end-of-life versions 3.6 to 3.10 in the official `python:X-slim` containers, like the
 command above, the others with `actions/setup-python`) and on Windows with 3.8, 3.11, 3.14 and 3.15. From 3.7 on it
-runs in the strict `-X dev -W error` mode. Like `make strict`, every job also fails when the output contains
+runs in the strict `-X dev -W error` mode. Like `make strict`, every job runs the suite through `tests/leakgate.py`, which also fails when the output contains
 "Exception ignored": a warning raised in a finalizer (an unclosed socket found by the garbage collector, a coroutine
 never awaited) is printed that way, and `-W error` alone cannot turn it into a failure. A pushed `v*` tag must match
 `--version`.
