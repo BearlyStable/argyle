@@ -16,7 +16,8 @@ class LeakGateTests(unittest.TestCase):
     def _run(self, code):
         out, err = io.BytesIO(), io.StringIO()
         status = leakgate.run(_child(code), out, err)
-        return status, out.getvalue(), err.getvalue()
+        # A text-mode pipe writes \r\n on Windows; the gate copies the child's bytes as they are.
+        return status, out.getvalue().replace(b"\r\n", b"\n"), err.getvalue()
 
     def test_clean_run_passes_and_its_output_is_copied(self):
         status, out, err = self._run("print('fine')")
