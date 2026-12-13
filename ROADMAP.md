@@ -166,11 +166,10 @@ only with a concrete user need.
   the tag: read the logs of the Windows and 3.6 to 3.12 jobs, not only the tick (done 2026-12-13: the leak gate's first
   Windows run found M1.18; all 14 jobs green on 8088b1b, logs read); and decide whether one process should listen on
   both families again, as 1.0.0's `--host ''` did (decided 2026-12-13: no, see Decisions). `origin/packaging-pypi`
-  (9d5ff4b, 2026-10-17: `pyproject.toml` and a publishing workflow) is not merged (left so by the owner on 2026-12-13); see below.
+  (9d5ff4b, 2026-10-17: `pyproject.toml` and a publishing workflow) is not merged: PR #3 was closed on 2026-12-13 (no PyPI package, see Decisions).
   Done 2026-12-13: CI green on f9ff813 (run 49121522065, every log read), CHANGELOG dated, annotated tag `v2.0.0` on
   f9ff813 (tag run 49122357312: all 15 jobs green, including "Tag matches --version"), and the GitHub release
-  "proxy.py 2.0.0" with `proxy.py` and `proxy.py.sha256` (downloaded again and checked against the tag). `v1.0.0` already exists at cdb074b (2026-10-09) and is not moved. No PyPI package unless the owner wants
-  one: it conflicts with "one file, nothing to install".
+  "proxy.py 2.0.0" with `proxy.py` and `proxy.py.sha256` (downloaded again and checked against the tag). `v1.0.0` already exists at cdb074b (2026-10-09) and is not moved.
 
 ## Decisions
 
@@ -189,6 +188,7 @@ only with a concrete user need.
 | 2026-12-02 | An empty `--host` is a usage error | Owner, for G5: an unset variable must not open the proxy on every interface. Wildcards are spelled `0.0.0.0` / `::` |
 | 2026-12-02 | Options must be spelled out in full (`allow_abbrev=False`) | Owner: the command line is a semver interface, and an abbreviation that works today breaks when a new option shares its prefix |
 | 2026-12-02 | Keep semantic versioning; the next release is 2.0.0, not 1.1.0 | Owner: refusing an empty `--host` breaks what 1.0.0 documented (`--host ''` listens on both) |
-| 2026-12-13 | 2.0.0 keeps one process per address family: no option to listen on IPv4 and IPv6 at once, `--host '*'` stays undocumented | Owner, before the `v2.0.0` tag: run two processes (`--host 0.0.0.0`, `--host ::`) if both are needed; an explicit option can come later in a minor release without breaking anything |
-| 2026-12-13 | Windows needs Python 3.10+ (was 3.8+); the Windows CI job runs 3.10, 3.11, 3.14, 3.15 | Owner, after the leak gate's first Windows run: on 3.8 and 3.9 the Proactor transport ignores `abort()` after `close()` (fixed in CPython 3.10), so `close_writer()` cannot drop data for a peer that stopped reading and its socket stays open. Both versions are past end of life, and 2.0.0 is a major release anyway (M1.18) |
 | 2026-12-02 | `make strict`, CI and `compat-runner` fail on "Exception ignored" | Tooling review: `-W error` cannot fail a warning raised in a finalizer, so leaks passed silently |
+| 2026-12-13 | Windows needs Python 3.10+ (was 3.8+); the Windows CI job runs 3.10, 3.11, 3.14, 3.15 | Owner, after the leak gate's first Windows run: on 3.8 and 3.9 the Proactor transport ignores `abort()` after `close()` (fixed in CPython 3.10), so `close_writer()` cannot drop data for a peer that stopped reading and its socket stays open. Both versions are past end of life, and 2.0.0 is a major release anyway (M1.18) |
+| 2026-12-13 | 2.0.0 keeps one process per address family: no option to listen on IPv4 and IPv6 at once, `--host '*'` stays undocumented | Owner, before the `v2.0.0` tag: run two processes (`--host 0.0.0.0`, `--host ::`) if both are needed; an explicit option can come later in a minor release without breaking anything |
+| 2026-12-13 | No PyPI package: PR #3 (`packaging-pypi`, 9d5ff4b: `pyproject.toml` and a publishing workflow) closed without merging; the branch is kept | Owner: a package conflicts with "one file, nothing to install", and the single file is already published as the asset of each GitHub release, with its SHA-256 |
