@@ -576,13 +576,33 @@ class _ConsumedAsyncioErrors(object):
         return self
 
     def __exit__(self, *exc_info):
-        gc.collect()  # "never retrieved" is logged when the failed future is collected
-        self._logger.propagate = self._propagate
-        self._logger.removeHandler(self._handler)
-        for record in self.records:
-            if not any(text in record.getMessage() for text in self.EXPECTED):
-                self._logger.handle(record)  # something else went wrong: let the test fail
+        # Under -W error a ResourceWarning from a finalizer can only be printed ("Exception ignored");
+        # recorded, the test can check what was left over (``resource_warnings``, "Category: message").
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            gc.collect()  # "never retrieved" is logged when the failed future is collected
+            self._logger.propagate = self._propagate
+            self._logger.removeHandler(self._handler)
+            self._handler = None
+            unexpected = [record for record in self.records
+                          if not any(text in record.getMessage() for text in self.EXPECTED)]
+            # The expected records carry the failed accepts' tracebacks, and through them the
+            # sockets IocpProactor made for those accepts (see _SPARE_ACCEPT_SOCKET). Dropped and
+            # collected here, those sockets are finalized now, not during some later test.
+            del self.records[:]
+            gc.collect()
+        self.resource_warnings = ["%s: %s" % (w.category.__name__, w.message) for w in caught]
+        del caught[:]  # each entry holds the finalized object itself
+        for record in unexpected:
+            self._logger.handle(record)  # something else went wrong: let the test fail
         return False
+
+
+# CPython's IocpProactor.accept() makes the socket for the next client before AcceptEx and closes it
+# only when the accept is cancelled, not when it fails (a client that reset before it was accepted):
+# such a socket is left to the garbage collector. Never bound or connected, its repr has no address.
+_SPARE_ACCEPT_SOCKET = re.compile(
+    r"ResourceWarning: unclosed <socket\.socket fd=\d+, family=[\w.]+, type=[\w.]+, proto=0>$")
 
 
 def _reset_clients(port, count, started):
@@ -631,7 +651,7 @@ class ResetRaceTests(IntegrationTestCase):
             started.wait(5)
             time.sleep(0.3)  # connects and resets pile up while no accept can run
 
-        with _ConsumedAsyncioErrors():
+        with _ConsumedAsyncioErrors() as consumed:
             self.loop.call_soon(block_the_loop)
             await asyncio.sleep(0.6)
             await self.loop.run_in_executor(None, thread.join, 10)
@@ -645,6 +665,11 @@ class ResetRaceTests(IntegrationTestCase):
             reader, writer = kept
             writer.write(b"still here")
             self.assertEqual(await asyncio.wait_for(reader.readexactly(10), 5), b"still here")
+        # The failed accepts leave at most one spare socket each (none once CPython closes them);
+        # any other leftover is a leak of this test or of the proxy.
+        others = [text for text in consumed.resource_warnings if not _SPARE_ACCEPT_SOCKET.match(text)]
+        self.assertEqual(others, [])
+        self.assertLessEqual(len(consumed.resource_warnings), 30)
 
     async def assert_served(self, server, timeout=3.0):
         reader, writer = await asyncio.wait_for(

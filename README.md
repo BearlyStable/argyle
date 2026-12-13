@@ -83,7 +83,10 @@ $env:SOCKS5_USER = "alice"; $env:SOCKS5_PASS = "s3cret"; py proxy.py --auth
   before each further attempt, so a broken listener can never spin the CPU. In a test under Wine, every probe got
   through during a 25 s reset flood. With
   `--verbose`, each failed accept logs a debug line and asyncio adds its own "Task exception was never retrieved"
-  traceback, so a reset flood floods the log; without `--verbose` nothing is printed.
+  traceback, so a reset flood floods the log; without `--verbose` nothing is printed. One leftover stays with
+  asyncio: it makes the socket for the next client before each accept and closes it only if the accept is cancelled,
+  not if it fails, so after each failed accept that socket stays open until Python's garbage collector frees it
+  (the proxy never receives it). The CI run on 2026-12-13 found 29 such sockets after a test with 30 resetting clients.
 
 ### Optional authentication (RFC 1929)
 
