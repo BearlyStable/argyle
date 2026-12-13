@@ -9,12 +9,15 @@ It replaces the earlier thread-per-connection `s5.py`, which is still in the git
 
 ## Requirements
 
-* **Python 3.6 or newer on Linux, 3.8 or newer on Windows.** Nothing else: standard library only, zero third-party
+* **Python 3.6 or newer on Linux, 3.10 or newer on Windows.** Nothing else: standard library only, zero third-party
   packages.
 * Nothing needs to be installed or written to disk. The whole program is `proxy.py`.
 * **Linux** is the main platform: developed there, tested on Python 3.6 to 3.15. **Windows** is tested in CI on
-  Python 3.8, 3.11, 3.14 and 3.15 (see "Windows" below). Python 3.6 and 3.7 are not supported on Windows: their
+  Python 3.10, 3.11, 3.14 and 3.15 (see "Windows" below). Python 3.6 and 3.7 are not supported on Windows: their
   default event loop uses `select()`, which Windows limits to 512 sockets, so about 255 clients would crash it.
+  Neither are 3.8 and 3.9: their Windows event loop ignores `abort()` on a socket that is already closing (fixed in
+  3.10), so the 5 s limit for a peer that has stopped reading (`CLOSE_GRACE`, below) does not work there and such a
+  peer could keep a socket open for as long as it likes. Both versions are past their end of life.
   **macOS** is best effort: it uses only POSIX calls the tests exercise on Linux, but nothing runs it there.
 
 ## Usage
@@ -284,7 +287,7 @@ docker run --rm -v "$PWD":/w:ro -w /w python:3.6-slim python -m unittest discove
 
 A GitHub Actions workflow (`.github/workflows/tests.yml`) runs the suite for every push and pull request: on Linux
 with Python 3.6 to 3.15 (the end-of-life versions 3.6 to 3.10 in the official `python:X-slim` containers, like the
-command above, the others with `actions/setup-python`) and on Windows with 3.8, 3.11, 3.14 and 3.15. From 3.7 on it
+command above, the others with `actions/setup-python`) and on Windows with 3.10, 3.11, 3.14 and 3.15. From 3.7 on it
 runs in the strict `-X dev -W error` mode. Like `make strict`, every job runs the suite through `tests/leakgate.py`, which also fails when the output contains
 "Exception ignored": a warning raised in a finalizer (an unclosed socket found by the garbage collector, a coroutine
 never awaited) is printed that way, and `-W error` alone cannot turn it into a failure. A pushed `v*` tag must match

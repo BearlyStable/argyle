@@ -20,7 +20,9 @@ Prepared as 1.1.0 in October and never released. Renamed to 2.0.0 on 2026-12-02 
 
 ### Added
 
-- **Windows support, Python 3.8 and later.** Tested in CI on `windows-latest` (3.8, 3.11, 3.14, 3.15).
+- **Windows support, Python 3.10 and later.** Tested in CI on `windows-latest` (3.10, 3.11, 3.14, 3.15). Python 3.8
+  and 3.9 are not supported there: their Windows event loop ignores `abort()` on a closing socket, so a peer that
+  has stopped reading could keep a socket open indefinitely (found by the leak gate on 2026-12-13).
   - Ctrl-C and Ctrl-Break stop the proxy with status 0 and no output, also when pressed repeatedly.
   - Overlapped-connect errors get their proper reply code (`ERROR_NETWORK_UNREACHABLE` REP 03, `ERROR_HOST_UNREACHABLE`
     REP 04, `ERROR_SEM_TIMEOUT` REP 06) instead of REP 01.
@@ -44,7 +46,7 @@ Prepared as 1.1.0 in October and never released. Renamed to 2.0.0 on 2026-12-02 
 - Seeded, structure-aware fuzz tests for the parsers; a regression test for descriptor exhaustion (`EMFILE`); tests
   that pin the `01 01` answer to empty credentials and the close after every error reply.
 - The test base class also fails a test on ERROR log records inside `assertLogs` blocks and during teardown.
-- CI covers Python 3.6 to 3.15 on Linux and 3.8 to 3.15 on Windows, and checks that a release tag matches
+- CI covers Python 3.6 to 3.15 on Linux and 3.10 to 3.15 on Windows, and checks that a release tag matches
   `--version`. `make py36` uses a local `python3.6` when there is one, otherwise Docker.
 - The pre-commit hook checks the staged content, not the working tree; a Claude Code hook blocks commits that skip the
   hooks and force-pushes in any spelling.

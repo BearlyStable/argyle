@@ -29,7 +29,8 @@ Behaviour that differs between Python versions and is handled explicitly:
   * asyncio.wait_for() can swallow a cancellation that arrives just as the awaited
     thing finishes (3.8-3.11), so shutdown cancels client tasks repeatedly until they end.
 
-Windows is supported on Python 3.8+ only (the default ProactorEventLoop). Ctrl-C and Ctrl-Break stop
+Windows is supported on Python 3.10+ only (the default ProactorEventLoop; on 3.8 and 3.9 its
+transports ignore abort() after close(), which close_writer() relies on). Ctrl-C and Ctrl-Break stop
 the proxy there through signal.signal() handlers, because the loop has no add_signal_handler(); other
 processes cannot send SIGTERM on Windows (taskkill /F and Popen.terminate() end the process at once).
 There the proxy also accepts connections itself instead of through asyncio's server: asyncio closes its

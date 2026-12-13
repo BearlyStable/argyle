@@ -87,7 +87,7 @@ the Linux `EMFILE` retries (M1.17).
 - [x] **M1.7** README rows for the reserved byte, the RFC 1929 failure reply (`01 01`, then close) and empty
   credentials; tests `test_zero_length_username_or_password_on_the_wire_gets_01_01_and_a_close` and
   `test_every_error_reply_is_followed_by_eof_within_the_rfc_limit` (each red against a mutant, green on the code).
-- [x] **M1.6** Windows is supported on Python 3.8+ and tested in CI (`windows` job: 3.8, 3.11, 3.14, 3.15); macOS is
+- [x] **M1.6** Windows is supported on Python 3.8+ (3.10+ since 2026-12-13, M1.18) and tested in CI (`windows` job: 3.8, 3.11, 3.14, 3.15); macOS is
   best effort. Designed by `architect`, challenged by `devils-advocate` (3.6/3.7 dropped on Windows: their `select()`
   loop crashes at about 255 clients), reviewed by `security-auditor` (the first listener watchdog was replaced by an
   own accept loop: a client resetting in a loop kept the watched listener closed most of the time). CPython gh-93821
@@ -121,6 +121,17 @@ the Linux `EMFILE` retries (M1.17).
   1 to 3% of one CPU over two minutes, without growing. Recovery is slow with few free descriptors: connections
   abandoned in the queue are accepted first (one free descriptor, about 55 queued: a new client waited 28 s). Lean: use the proxy's own accept loop (`_accept_loop`, already tested on Linux) there too,
   or accept and document. *architect, then devils-advocate; behaviour change.*
+- [ ] **M1.18** Windows leaks found by the leak gate's first Windows run (2026-12-13; it had only run on Linux). All
+  tests passed, but every Windows job printed about 29 "unclosed socket" warnings; the October runs had them too.
+  Located with `-X tracemalloc=25 -W always::ResourceWarning` on the branch `diag-windows-leaks`:
+  (1) CPython's `IocpProactor.accept()` closes the socket it makes for an `AcceptEx` only when the accept is cancelled,
+  not when it fails, so each client that resets before it is accepted leaves a socket to the garbage collector; the
+  30 resetting clients of `ResetRaceTests` (Windows only) left 29. The test now collects and checks them itself
+  (839e1ab; a mutant leaking a connected socket fails it), README "Windows" documents it. Upstream report: open.
+  (2) On 3.8 and 3.9 the Proactor transport ignores `abort()` after `close()` (`_force_close` returns when
+  `_closing`; fixed in 3.10), so `close_writer()`'s `CLOSE_GRACE` abort does nothing and a peer that stopped reading
+  keeps the proxy's socket open (`test_a_sender_is_stalled_while_the_target_does_not_read` on 3.8). Owner decision:
+  Windows needs 3.10+ (see Decisions). Left: CI green on all 14 jobs.
 - [ ] **M0.8** Tooling gaps from the 2026-12-02 review (minor): the static 3.6 guard misses
   `subprocess.run(capture_output=...)`, `from asyncio import create_task`, `wait_closed()` and some post-3.6 grammar;
   the ask list misses `rm -fr`, `git checkout -- .` and `git restore .`; the read-only git allow rules permit
@@ -173,4 +184,5 @@ only with a concrete user need.
 | 2026-12-02 | An empty `--host` is a usage error | Owner, for G5: an unset variable must not open the proxy on every interface. Wildcards are spelled `0.0.0.0` / `::` |
 | 2026-12-02 | Options must be spelled out in full (`allow_abbrev=False`) | Owner: the command line is a semver interface, and an abbreviation that works today breaks when a new option shares its prefix |
 | 2026-12-02 | Keep semantic versioning; the next release is 2.0.0, not 1.1.0 | Owner: refusing an empty `--host` breaks what 1.0.0 documented (`--host ''` listens on both) |
+| 2026-12-13 | Windows needs Python 3.10+ (was 3.8+); the Windows CI job runs 3.10, 3.11, 3.14, 3.15 | Owner, after the leak gate's first Windows run: on 3.8 and 3.9 the Proactor transport ignores `abort()` after `close()` (fixed in CPython 3.10), so `close_writer()` cannot drop data for a peer that stopped reading and its socket stays open. Both versions are past end of life, and 2.0.0 is a major release anyway (M1.18) |
 | 2026-12-02 | `make strict`, CI and `compat-runner` fail on "Exception ignored" | Tooling review: `-W error` cannot fail a warning raised in a finalizer, so leaks passed silently |

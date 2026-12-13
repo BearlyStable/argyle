@@ -1,11 +1,12 @@
-# Runs the whole test suite on every Python the project supports: 3.6 to 3.15 on Linux, 3.8 to 3.15 on Windows.
+# Runs the whole test suite on every Python the project supports: 3.6 to 3.15 on Linux, 3.10 to 3.15 on Windows.
 #
 # End-of-life interpreters (3.6 to 3.10) run in the official python:X-slim container, the same way
 # README.md suggests trying 3.6 locally; hosted runners no longer provide them reliably. Current
 # interpreters use actions/setup-python. From 3.7 on the suite runs in strict mode (-X dev turns on
 # ResourceWarning and asyncio debug checks, -W error makes a warning inside a test a failure); -X dev does not
-# exist on 3.6. Windows starts at 3.8, the first version whose default event loop (Proactor) is not
-# limited to 512 sockets by select(). A pushed v* tag must match what proxy.py --version prints.
+# exist on 3.6. Windows starts at 3.10: 3.6 and 3.7 default to a select() loop limited to 512 sockets, and
+# on 3.8 and 3.9 the Proactor transport ignores abort() after close() (fixed in 3.10), so a peer that
+# stopped reading could keep a socket open forever. A pushed v* tag must match what proxy.py --version prints.
 # -W error cannot fail a test for a warning raised in a finalizer (an unclosed socket found by the garbage
 # collector, a coroutine never awaited): Python prints "Exception ignored ..." and the run still passes, so every
 # job runs the suite through tests/leakgate.py, which also fails on that line.
@@ -75,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.8", "3.11", "3.14", "3.15"]
+        python: ["3.10", "3.11", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7
         with:

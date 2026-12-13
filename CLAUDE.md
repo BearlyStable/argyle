@@ -26,7 +26,7 @@ Slow modules: `test_hardening` (~40 s), `test_cli` (~33 s), `test_integration` (
 Do not break these without an explicit owner decision recorded in `ROADMAP.md` (Decisions).
 
 1. **One file, standard library only.** `proxy.py` has no third-party imports and needs nothing on disk.
-2. **Python 3.6 to current (3.15) on Linux, 3.8 to current on Windows.** No `asyncio.run`, `create_task`,
+2. **Python 3.6 to current (3.15) on Linux, 3.10 to current on Windows.** No `asyncio.run`, `create_task`,
    `get_running_loop`, `current_task`, `all_tasks`, `StreamWriter.wait_closed/is_closing`,
    `from __future__ import annotations`, walrus, positional-only parameters, f-string `=`. `tests/test_compat.py`
    catches the common cases; it cannot prove compatibility: only `make py36` or CI can.
