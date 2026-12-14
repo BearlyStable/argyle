@@ -86,13 +86,13 @@ CLOSE_GRACE = 5.0  # seconds a closing socket may keep flushing data to a peer t
 BUFFER_SIZE = 64 * 1024  # per-read chunk and StreamReader limit; bounds memory per connection
 
 # On Windows asyncio's server closes its listening socket for good when one accept fails (CPython
-# gh-93821, open), so the proxy accepts by itself there and the socket is never closed by an error.
+# gh-93821, open), so the proxy accepts by itself there and an accept error never closes the socket.
 _OWN_ACCEPT = sys.platform == "win32"
 ACCEPT_RETRY_DELAY = 1.0  # seconds to wait after EMFILE and friends, like asyncio's own server
 ACCEPT_ERROR_DELAY = 0.01  # seconds after an unexpected accept error, so a failing listener cannot spin the CPU
 ACCEPT_ERROR_BURST = 200  # consecutive unexpected errors that only yield before that delay, see _accept_loop
 
-EXIT_STARTUP_FAILED = 1
+EXIT_STARTUP_FAILED = 1  # could not start, and also: an accept loop ended while the proxy was running
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +282,19 @@ def _is_ip_literal(host):
     return True
 
 
+def _scoped_host(sockaddr):
+    """The host of a getaddrinfo() sockaddr, with the IPv6 scope id as a numeric zone (fe80::1%7) if it has one.
+
+    open_connection() takes a host and a port, not a sockaddr, so a link-local address would lose the
+    interface it was resolved for; asyncio resolves the zone again (numerically) and connects with that scope.
+    Python 3.6 already writes the zone into the host (fe80::1%eth0), which is used as it is.
+    """
+    host = sockaddr[0]
+    if len(sockaddr) >= 4 and sockaddr[3] and "%" not in host:
+        return "%s%%%d" % (host, sockaddr[3])
+    return host
+
+
 async def connect_upstream(host, port, timeout=CONNECT_TIMEOUT):
     """Resolve ``host`` and open a TCP connection to it; returns ``(reader, writer)``.
 
@@ -303,7 +316,7 @@ async def connect_upstream(host, port, timeout=CONNECT_TIMEOUT):
         addresses = [(host, port)]
     else:
         infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout)
-        addresses = [info[4][:2] for info in infos]
+        addresses = [(_scoped_host(info[4]), info[4][1]) for info in infos]
     errors = []
     for index, (address, address_port) in enumerate(addresses):
         remaining = deadline - loop.time()
@@ -491,6 +504,7 @@ class Socks5Server:
         self._own_accept = _OWN_ACCEPT  # tests set it to exercise the own accept loop on Linux
         self._sockets = []  # own listening sockets
         self._accept_tasks = []
+        self._listeners_lost = None  # future, set by start(): resolved when an accept loop ends outside stop()
 
     @property
     def active_connections(self):
@@ -498,7 +512,13 @@ class Socks5Server:
         return len(self._tasks)
 
     async def start(self):
-        """Bind and start accepting; ``self.port`` is updated with the bound port."""
+        """Bind and start accepting; ``self.port`` is updated with the bound port.
+
+        An accept loop that ends outside stop() (it raised something that is not an OSError, returned, or
+        was cancelled) resolves ``_listeners_lost``, which ``_run`` waits for: the proxy then stops serving
+        and exits. The accept tasks are created without a suspension after start()'s last await.
+        """
+        self._listeners_lost = asyncio.get_event_loop().create_future()
         if self._own_accept:
             self._sockets = await _listen(self.host, self.port)
             socks = self._sockets
@@ -515,10 +535,35 @@ class Socks5Server:
                             "anyone who can reach it can use this proxy", _fmt_addr(addr))
         self.port = socks[0].getsockname()[1]
         for sock in self._sockets:
-            self._accept_tasks.append(asyncio.ensure_future(self._accept_loop(sock)))
+            task = asyncio.ensure_future(self._accept_loop(sock))
+            task.add_done_callback(lambda task, addr=sock.getsockname(): self._accept_ended(task, addr))
+            self._accept_tasks.append(task)
+
+    def _accept_ended(self, task, addr):
+        # The outcome is fetched first: nothing below may keep it from being retrieved.
+        exc = None if task.cancelled() else task.exception()
+        if self._closing:
+            return
+        try:
+            if exc is not None:
+                try:
+                    text = _loggable(str(exc))
+                except Exception:  # str() of a foreign exception can fail; the loss must still be reported
+                    text = "?"
+                log.error("stopped accepting on %s: %s: %s", _fmt_addr(addr), type(exc).__name__, text,
+                          exc_info=exc)
+            else:
+                log.warning("stopped accepting on %s", _fmt_addr(addr))
+        finally:
+            if not self._listeners_lost.done():
+                self._listeners_lost.set_result(None)
 
     async def _accept_loop(self, listener):
-        """Accept on one listening socket until cancelled; an accept error never closes it."""
+        """Accept on one listening socket until cancelled.
+
+        An OSError never ends it (it is retried); anything else ends the loop, which ends the server
+        (see start()).
+        """
         loop = asyncio.get_event_loop()
         failures = 0
         while True:
@@ -689,6 +734,24 @@ def _env_bytes(text):
     return os.fsencode(text)
 
 
+class _VersionAction(argparse.Action):
+    """``--version``: print "proxy.py X.Y.Z" as one line on stdout and exit 0.
+
+    argparse's own version action formats the line like help text, wrapped to the terminal width
+    (an exported COLUMNS=12 printed "proxy.py" and "2.0.0" on two lines), and scripts compare one exact
+    line. The line goes out through argparse's own _print_message (the same in 3.6 to 3.15), so a missing
+    or broken stdout behaves as it did with argparse's action.
+    """
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS,
+                 help="show program's version number and exit"):
+        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser._print_message("%s %s\n" % (parser.prog, __version__), sys.stdout)
+        parser.exit()
+
+
 def _parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="proxy.py", description="Minimal SOCKS5 (RFC 1928) CONNECT proxy.",
@@ -703,7 +766,7 @@ def _parse_args(argv):
                         help="log connections and errors to stderr (default: no output at all)")
     parser.add_argument("--auth", action="store_true",
                         help="require RFC 1929 username/password authentication (default: off)")
-    parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
+    parser.add_argument("--version", action=_VersionAction)
     args = parser.parse_args(argv)
     if args.host == "":
         # An empty string binds every interface, which an unset shell variable would do unnoticed.
@@ -717,9 +780,14 @@ def _parse_args(argv):
         args.credentials = (_env_bytes(user), _env_bytes(password))
         if max(len(part) for part in args.credentials) > 255:
             parser.error("SOCKS5_USER and SOCKS5_PASS may be at most 255 bytes each (RFC 1929)")
-    elif user or password:
+    elif user is not None or password is not None:
         # Credentials that are silently ignored would leave an open proxy behind a false
-        # sense of security, so refuse to start instead.
+        # sense of security, so refuse to start instead. A variable that is present but empty
+        # counts too: an exported empty placeholder is a sign that authentication was intended.
+        if not user and not password:
+            parser.error("SOCKS5_USER/SOCKS5_PASS are present but empty and --auth was not given: "
+                         "remove them from the environment to run without authentication, "
+                         "or give both a value and add --auth")
         parser.error("SOCKS5_USER/SOCKS5_PASS are set but --auth was not given: "
                      "add --auth to require them, or unset them to run without authentication")
     return args
@@ -746,8 +814,16 @@ async def _run(server):
                 pass
         except RuntimeError:
             pass  # not the main thread
-    await server.start()
-    await stop.wait()
+    stopping = asyncio.ensure_future(stop.wait())
+    try:
+        await server.start()
+        await asyncio.wait([stopping, server._listeners_lost], return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        stopping.cancel()
+    if server._listeners_lost.done():  # a loss wins over a stop seen in the same iteration
+        log.error("no longer accepting connections: exiting")
+        return EXIT_STARTUP_FAILED
+    return 0
 
 
 def main(argv=None):
@@ -768,7 +844,7 @@ def main(argv=None):
     main_task = loop.create_task(_run(server))
     status = 0
     try:
-        loop.run_until_complete(main_task)
+        status = loop.run_until_complete(main_task)
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError) as exc:  # address in use, unresolvable or malformed --host, ...

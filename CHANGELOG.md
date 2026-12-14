@@ -3,6 +3,27 @@
 All notable changes to `proxy.py`. Versions follow [semantic versioning](https://semver.org/); the version is in
 `proxy.py` itself (`python3 proxy.py --version`), and each release is a `vX.Y.Z` tag on the commit that sets it.
 
+## Unreleased
+
+### Fixed
+
+- **An empty `SOCKS5_USER` or `SOCKS5_PASS` without `--auth` is a usage error** (exit status 2), as the README
+  already promised for credentials set without `--auth`. Until now a variable that was present but empty counted
+  as unset, so `SOCKS5_USER= SOCKS5_PASS= python3 proxy.py` started an open proxy. Launch scripts that export
+  empty placeholders and run without `--auth` must now remove the variables from the environment instead.
+- **A target name that resolves to a link-local IPv6 address keeps its interface.** On Python 3.7 and later the
+  scope id that the resolver returned was dropped, so `fe80::` targets were connected without the interface they
+  were found on (on Linux: `REP 01`, "Invalid argument"). Each address is now tried with its own scope id (needs
+  3.7.4 or later; 3.6 was not affected).
+- **`--version` prints one line at any terminal width.** argparse wrapped it like help text, so with an exported
+  `COLUMNS` of 15 or less (or in a narrow terminal, when stdout is the terminal) it printed `proxy.py` and the
+  version on two lines, and a script comparing the exact line failed.
+- **A proxy that can no longer accept connections exits with status 1 instead of running on.** On Windows (the
+  proxy's own accept loop), an accept that failed with an error other than a socket error ended accepting on that
+  listening socket without a word, and with one listener the process kept running and served nothing. Now every
+  listening socket is closed, open connections are cancelled, the error is logged with its traceback (with
+  `--verbose`), and the proxy exits with status 1. Socket errors are retried as before.
+
 ## 2.0.0 (2026-12-13)
 
 Prepared as 1.1.0 in October and never released. Renamed to 2.0.0 on 2026-12-02 because it now refuses an empty

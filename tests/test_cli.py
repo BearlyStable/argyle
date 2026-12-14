@@ -4,8 +4,10 @@ Covers the CLI contract: options and defaults, silent-by-default output, --verbo
 exit statuses, running from stdin, the optional --auth mode and graceful shutdown.
 
 Clients are plain blocking sockets and the target is an echo server on a thread of the test
-process, so nothing outside 127.0.0.1 is contacted (one test briefly starts the proxy on
-0.0.0.0 to see its open-proxy warning; nothing connects to it).
+process, so nothing outside 127.0.0.1 is contacted and nothing listens beyond loopback: every child gets
+a loopback --host (or the default), checked before it starts (tests/loopback.py). The open-proxy warning
+for a wildcard address, and the refusal of an empty --host, are checked with a child whose listener is fake
+(FAKE_LISTENER), not with a real wildcard bind.
 Standard library only, Python 3.6 compatible.
 """
 
@@ -22,7 +24,8 @@ import threading
 import time
 import unittest
 
-from tests.support import ROOT, WINDOWS, popen_kwargs, proxy as proxy_module, scaled, send_stop
+from tests import loopback
+from tests.support import ROOT, WINDOWS, child_env, popen_kwargs, proxy as proxy_module, scaled, send_stop
 
 # What cannot work on Windows (the rest of this module runs there too):
 SIGINT_NOT_DELIVERABLE = ("Windows cannot deliver SIGINT to a child that is the leader of its own process "
@@ -39,15 +42,6 @@ REFUSED_REPLY = b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00"  # REP 05, BND.ADDR 
 WARNINGS_VISIBLE = ("-X", "dev", "-W", "default") if sys.version_info >= (3, 7) else ("-W", "default")
 
 
-def child_env(**extra):
-    """The current environment minus anything that could change the proxy's behaviour."""
-    env = dict(os.environ)
-    for name in ("SOCKS5_USER", "SOCKS5_PASS", "PYTHONWARNINGS", "PYTHONDEVMODE", "PYTHONASYNCIODEBUG"):
-        env.pop(name, None)
-    env.update(extra)
-    return env
-
-
 def free_port():
     """A port on 127.0.0.1 that nothing is listening on right now (a tiny race is accepted)."""
     sock = socket.socket()
@@ -62,8 +56,9 @@ class ProxyProcess(object):
     """proxy.py running as a real subprocess; stdout and stderr are collected by reader threads."""
 
     def __init__(self, args=(), python_args=(), script=PROXY_PY, env=None,
-                 stdin=subprocess.DEVNULL, cwd=None):
+                 stdin=subprocess.DEVNULL, cwd=None, binds=True):
         self.verbose = "--verbose" in args
+        loopback.check_child_argv(args, binds)  # binds=False: a script whose listener is fake
         command = [sys.executable] + list(python_args) + [script] + list(args)
         self.proc = subprocess.Popen(
             command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -282,8 +277,77 @@ def send_userpass(sock, username, password):
     return recv_exact(sock, 2)
 
 
+# A child that runs the real CLI (argument parsing, logging to stderr, signals, exit status) but whose listener
+# is fake: nothing is opened, the "bound" addresses are made up. ``own_accept`` picks which code path of
+# Socks5Server.start() runs: asyncio.start_server() is faked, or _listen() (the Windows path) with an accept
+# loop that only waits. Such a child can be given any --host, even an empty one, without exposing a proxy.
+FAKE_LISTENER = """\
+import asyncio
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, %(root)r)
+import proxy
+
+ADDRESSES = %(addresses)r
+
+
+class FakeSocket(object):
+    def __init__(self, address):
+        self.address = address
+
+    def getsockname(self):
+        return self.address
+
+    def fileno(self):
+        return -1
+
+    def close(self):
+        pass
+
+
+class FakeServer(object):
+    sockets = [FakeSocket(address) for address in ADDRESSES]
+
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        pass
+
+
+async def start_server(*args, **kwargs):
+    return FakeServer()
+
+
+async def listen(host, port):
+    return [FakeSocket(address) for address in ADDRESSES]
+
+
+async def accept_loop(self, listener):
+    await asyncio.sleep(3600)
+
+
+asyncio.start_server = start_server
+proxy._listen = listen
+proxy.Socks5Server._accept_loop = accept_loop
+proxy._OWN_ACCEPT = %(own_accept)r
+proxy._exit(proxy.main(sys.argv[1:]))
+"""
+
+
 class CliTestCase(unittest.TestCase):
     """Helpers that register their own cleanup, so tests cannot leak processes or sockets."""
+
+    def fake_listener_script(self, addresses=(("127.0.0.1", 1080),), own_accept=False):
+        """Path of a script that runs proxy.main() with a fake listener (see FAKE_LISTENER); start it with
+        ``start_proxy(..., script=path, binds=False)``."""
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        script = os.path.join(directory, "fake_listener.py")
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write(FAKE_LISTENER % {"root": ROOT, "addresses": list(addresses), "own_accept": own_accept})
+        return script
 
     def start_proxy(self, *args, **kwargs):
         proc = ProxyProcess(args, **kwargs)
@@ -461,36 +525,58 @@ class BindTests(CliTestCase):
         proxy.wait_for_stderr(r"listening on 127\.0\.0\.1:%d\b" % port)
         socket.create_connection(("127.0.0.1", port), timeout=2).close()
 
-        # 127.0.0.2 is loopback too, so a wildcard listener answers there but a 127.0.0.1 one does not.
+        # 127.0.0.2 is loopback too, but a listener on 127.0.0.1 does not answer there. The control is a
+        # listener on 127.0.0.2 itself: it shows that the address is usable on this host.
         control = socket.socket()
         self.addCleanup(control.close)
-        control.bind(("0.0.0.0", 0))
-        control.listen(1)
         try:
+            control.bind(("127.0.0.2", 0))
+            control.listen(1)
             socket.create_connection(("127.0.0.2", control.getsockname()[1]), timeout=2).close()
         except OSError:
             self.skipTest("127.0.0.2 is not usable on this host")
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.2", port), timeout=2)
 
-    def test_open_proxy_warning_only_when_non_loopback_and_no_auth(self):
-        """CLI: --verbose warns about an open proxy for 0.0.0.0 without --auth, not for loopback or with --auth."""
+    def run_with_fake_bound_addresses(self, addresses, *args, **kwargs):
+        """The verbose stderr of a proxy that thinks it is listening on ``addresses`` (getsockname() tuples)."""
+        own_accept = kwargs.pop("own_accept", False)
+        script = self.fake_listener_script(addresses, own_accept)
+        proxy = self.start_proxy("--port", "0", "--verbose", *args, script=script, binds=False, **kwargs)
+        proxy.wait_for_stderr(r"listening on")
+        status, out, err = proxy.stop()
+        self.assertEqual((status, out), (0, b""))
+        return err.decode("utf-8")
+
+    def check_open_proxy_warnings(self, own_accept):
         env_auth = child_env(SOCKS5_USER="user", SOCKS5_PASS="pass")
 
-        def run(*args, **kwargs):
-            port = free_port()
-            proxy = self.start_proxy("--port", str(port), "--verbose", *args, **kwargs)
-            proxy.wait_for_stderr(r"listening on")
-            status, out, err = proxy.stop()
-            self.assertEqual((status, out), (0, b""))
-            return err.decode("utf-8")
+        def run(addresses, *args, **kwargs):
+            return self.run_with_fake_bound_addresses(addresses, *args, own_accept=own_accept, **kwargs)
 
-        loopback = run("--host", "127.0.0.1")
-        wildcard = run("--host", "0.0.0.0")
-        wildcard_auth = run("--host", "0.0.0.0", "--auth", env=env_auth)
-        self.assertNotIn("WARNING", loopback)
-        self.assertRegex(wildcard, r"WARNING .*not a loopback address and authentication is off")
+        loopback_only = run([("127.0.0.1", 4321), ("::1", 4322, 0, 0)])
+        wildcard = run([("0.0.0.0", 4321)])
+        wildcard_v6 = run([("::", 4321, 0, 0)])
+        mixed = run([("::1", 4321, 0, 0), ("0.0.0.0", 4322)])
+        wildcard_auth = run([("0.0.0.0", 4321)], "--auth", env=env_auth)
+        self.assertIn("listening on 127.0.0.1:4321", loopback_only)
+        self.assertNotIn("WARNING", loopback_only)
+        self.assertRegex(wildcard, r"WARNING .*0\.0\.0\.0:4321 is not a loopback address and authentication is off")
+        self.assertRegex(wildcard_v6, r"WARNING .*\[::\]:4321 is not a loopback address and authentication is off")
+        self.assertEqual(mixed.count("WARNING"), 1)  # only the wildcard one, not ::1
+        self.assertRegex(mixed, r"WARNING .*0\.0\.0\.0:4322 is not a loopback")
+        self.assertIn("listening on 0.0.0.0:4321", wildcard_auth)
         self.assertNotIn("WARNING", wildcard_auth)
+
+    def test_open_proxy_warning_only_when_non_loopback_and_no_auth(self):
+        """CLI: --verbose warns about an open proxy for a wildcard address without --auth, not for loopback
+        or with --auth. The addresses are faked: no wildcard socket is ever opened."""
+        self.check_open_proxy_warnings(own_accept=False)
+
+    def test_open_proxy_warning_on_the_own_accept_path(self):
+        """CLI: the same warnings when the proxy makes its own listening sockets (the only path on Windows):
+        ``_listen`` is faked instead of ``asyncio.start_server``."""
+        self.check_open_proxy_warnings(own_accept=True)
 
     def test_can_listen_on_ipv6_loopback(self):
         """CLI: --host accepts an IPv6 address (::1) and serves on it."""
@@ -515,14 +601,30 @@ class VersionTests(CliTestCase):
     """--version prints "proxy.py <version>" to stdout and exits 0 without starting anything."""
 
     def start_version(self, *args, **kwargs):
-        """The proxy with a terminal wide enough that argparse never wraps the version line, wherever
-        the suite runs (it takes the width from COLUMNS: at 12 it prints "proxy.py\\n2.0.0")."""
-        kwargs.setdefault("env", child_env(COLUMNS="200"))
+        """The proxy as the suite's environment has it: no terminal width is forced, see the width test."""
         return self.start_proxy(*args, **kwargs)
 
     def assert_version(self, proc):
         status, out, err = proc.wait_exit()
         self.assertEqual((status, lines(out), err), (0, "proxy.py %s\n" % proxy_module.__version__, b""))
+
+    def test_version_is_one_line_at_any_terminal_width(self):
+        """CLI (M4.6): the version line is never wrapped to the terminal. argparse's own --version formats it
+        like help text, so COLUMNS=12 printed "proxy.py\\n2.0.0" and a script (or the release job) comparing
+        one exact line failed. Checked narrow, wide and unset, run from the file and from stdin."""
+        widths = ("1", "12", "20", "200", None)
+        for script in (PROXY_PY, "-"):
+            for columns in widths:
+                with self.subTest(script=script, columns=columns):
+                    env = child_env()
+                    env.pop("COLUMNS", None)
+                    if columns is not None:
+                        env["COLUMNS"] = columns
+                    if script == "-":
+                        with open(PROXY_PY, "rb") as source:
+                            self.assert_version(self.start_proxy("--version", env=env, script="-", stdin=source))
+                    else:
+                        self.assert_version(self.start_proxy("--version", env=env))
 
     def test_version_is_printed_to_stdout_and_exits_0(self):
         """CLI: --version prints 'proxy.py <__version__>' on stdout, nothing on stderr, exit status 0."""
@@ -541,7 +643,7 @@ class VersionTests(CliTestCase):
         """CLI: --version exits 0 even where the same line without it is a usage error (status 2)."""
         self.assert_version(self.start_version("--auth", "--version"))  # no SOCKS5_USER/SOCKS5_PASS
         self.assert_version(self.start_version(
-            "--version", env=child_env(SOCKS5_USER="alice", SOCKS5_PASS="secret", COLUMNS="200")))  # no --auth
+            "--version", env=child_env(SOCKS5_USER="alice", SOCKS5_PASS="secret")))  # no --auth
 
     def test_version_from_stdin_says_proxy_py(self):
         """CLI: 'python - --version < proxy.py' prints the same line (the program name is not '-')."""
@@ -640,9 +742,11 @@ class UsageErrorTests(CliTestCase):
     def test_empty_host_is_a_usage_error(self):
         """CLI: --host '' and --host= exit 2 naming --host and the wildcards 0.0.0.0 and ::; nothing listens."""
         port = free_port()
+        # The child's listener is fake: were the empty host accepted, nothing real would listen on every interface.
+        script = self.fake_listener_script()
         for host_args in (("--host", ""), ("--host=",)):
             with self.subTest(host_args=host_args):
-                err = self.usage_error(*host_args + ("--port", str(port)))
+                err = self.usage_error(*host_args + ("--port", str(port)), script=script, binds=False)
                 message = err.split("error:", 1)[-1]  # the usage line names --host for every error
                 for expected in ("--host", "0.0.0.0", "::"):
                     self.assertIn(expected, message)
@@ -732,6 +836,17 @@ class AuthTests(CliTestCase):
         self.assertEqual(out, b"")
         self.assertIn(b"--auth", err)
         self.assertNotIn(self.PASSWORD.encode("utf-8"), err)
+
+    def test_empty_environment_credentials_without_the_flag_refuse_to_start(self):
+        """CLI: SOCKS5_USER/SOCKS5_PASS exported but empty, without --auth, is a usage error (status 2), not an
+        open proxy: present counts as set. With --verbose, nothing is logged as listening."""
+        for env in ({"SOCKS5_USER": "", "SOCKS5_PASS": ""}, {"SOCKS5_USER": ""}, {"SOCKS5_PASS": ""}):
+            with self.subTest(env=env):
+                proxy = self.start_proxy("--port", str(free_port()), "--verbose", env=child_env(**env))
+                status, out, err = proxy.wait_exit()
+                self.assertEqual((status, out), (2, b""), err)
+                self.assertIn(b"--auth", err)
+                self.assertNotIn(b"listening", err)
 
     def test_secrets_are_never_logged(self):
         """CLI --auth: neither the real password nor a failed attempt appears in stdout/stderr, even with --verbose."""

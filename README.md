@@ -52,10 +52,11 @@ Stop it with Ctrl-C or `SIGTERM` (Ctrl-C or Ctrl-Break on Windows); it stops lis
 exits with status 0.
 
 **Silent by default.** Without `--verbose` a running proxy prints nothing, not even errors.
-Failures show up only in the exit status: `1` = could not start (port in use, unusable `--host`, ...),
-`2` = invalid command line (argparse's usage message on stderr). The only other output is what you ask for:
+Failures show up only in the exit status: `1` = could not start (port in use, unusable `--host`, ...), or stopped
+accepting connections while running (an accept that failed with an error that is not a socket error: a bug, see
+below), `2` = invalid command line (argparse's usage message on stderr). The only other output is what you ask for:
 `--help` and `--version` print to stdout and exit with status 0 without starting the proxy.
-Run again with `--verbose` to see the reason for a failure.
+Run again with `--verbose` to see the reason for a failure (a failure while running may not happen again).
 
 ### Windows
 
@@ -83,8 +84,11 @@ $env:SOCKS5_USER = "alice"; $env:SOCKS5_PASS = "s3cret"; py proxy.py --auth
   aborted) is followed by the next one at once: pausing would let a client that resets in a loop slow everybody else
   down (a fixed 10 ms pause let only 3 of 24 probes through a reset flood in a test). When the system is out of
   descriptors or buffers the loop waits 1 s, as asyncio does, and after 200 unexpected errors in a row it waits 10 ms
-  before each further attempt, so a broken listener can never spin the CPU. In a test under Wine, every probe got
-  through during a 25 s reset flood. With
+  before each further attempt, so a broken listener can never spin the CPU (a socket error that never stops is
+  retried that way for ever). An accept that fails with anything else, which is a bug and not a network condition
+  (it includes a one-off `MemoryError`), is not retried: the proxy closes every listening socket, cancels the open
+  connections, logs the error with its traceback (with `--verbose`) and exits with status 1, instead of running on
+  without serving. In a test under Wine, every probe got through during a 25 s reset flood. With
   `--verbose`, each failed accept logs a debug line and asyncio adds its own "Task exception was never retrieved"
   traceback, so a reset flood floods the log; without `--verbose` nothing is printed. One leftover stays with
   asyncio: it makes the socket for the next client before each accept and closes it only if the accept is cancelled,
@@ -104,15 +108,19 @@ curl --proxy socks5h://alice:s3cret@127.0.0.1:1080 http://example.com/
   "no authentication" get `05 FF` (no acceptable method) and are disconnected.
 * Credentials come from the environment (`SOCKS5_USER`, `SOCKS5_PASS`), not from the command
   line, so they are not part of the command line that `ps` shows, and nothing has to be written to disk.
-  `--auth` without both variables set is a usage error: the proxy never silently falls back to open.
+  `--auth` without both variables set to a non-empty value is a usage error: the proxy never silently falls
+  back to open.
   The environment of a process is still readable by the same user and by root (`/proc/PID/environ`). The
   example above also leaves the password in your shell history, and its `curl` line puts it in curl's command
   line, where the process list shows it. To avoid both (bash or zsh), read it without echo and give it to the
   proxy alone, then let curl ask for it: `read -rs pw; SOCKS5_USER=alice SOCKS5_PASS="$pw" python3 proxy.py --auth`
   and `curl -U alice --proxy socks5h://127.0.0.1:1080 http://example.com/`.
-* The reverse is refused as well: `SOCKS5_USER`/`SOCKS5_PASS` set *without* `--auth` is a usage error
-  (exit status 2). Credentials that were silently ignored could leave you running an open proxy
-  while believing it is protected. Unset the variables to run without authentication.
+* The reverse is refused as well: `SOCKS5_USER`/`SOCKS5_PASS` present in the environment *without* `--auth`
+  is a usage error (exit status 2), even if they are empty. Credentials that were silently ignored could leave
+  you running an open proxy while believing it is protected, and an exported empty placeholder (`SOCKS5_PASS=`)
+  is a sign that authentication was meant. To run without authentication, remove both variables from the
+  proxy's environment (`unset SOCKS5_USER SOCKS5_PASS` in a POSIX shell, `Remove-Item Env:SOCKS5_USER,
+  Env:SOCKS5_PASS` in PowerShell, or delete the entries from a unit or compose file).
 * RFC 1929 sends the password **in clear text**. Use it on a trusted network or inside an encrypted
   tunnel such as SSH. There is no rate limiting.
 * Without `--auth` the proxy is open to everybody who can reach the listening address. That is why the
@@ -183,7 +191,12 @@ unreachable, network unreachable, not allowed, general), so a dual-stack `localh
 listening reports "refused" instead of a generic failure.
 IP literals (`ATYP` 1 and 4, or a domain-typed request that is itself an IP address) are connected to
 without a name lookup, so they keep working when the resolver is slow or wedged (a scoped IPv6 address such as
-`fe80::1%eth0` is the one exception: asyncio itself resolves the scope).
+`fe80::1%eth0` is the one exception: asyncio itself resolves the scope). A name that resolves to a link-local
+address keeps the interface it was resolved for: each address is tried with its own scope id, so the same
+`fe80::` address on two interfaces is two candidates. That scope is passed on as a numeric zone (`fe80::1%7`),
+which asyncio looks up again in the resolver's thread pool before it connects, within the same address's share of
+the connect budget (so a wedged pool turns such a target into a timeout). Python 3.7.0 to 3.7.3 drop the scope
+inside asyncio itself (fixed in 3.7.4); 3.6 keeps it.
 
 Host names are checked before they are resolved: an empty name, a name that is not valid UTF-8 and a name with a
 control character (a NUL would cut the name off in the resolver, a newline could forge log lines) get `REP 04`.
@@ -366,7 +379,8 @@ A proxy spends nearly all of its time waiting on sockets, and most of its connec
   The event loop is deliberately not closed first: closing it removes its signal handlers one at a time (after
   closing the wakeup descriptor), and a second Ctrl-C or `SIGTERM` in that moment would kill the process with a
   signal status or print a traceback. With the handlers left in place a late signal is a harmless no-op, so once
-  the proxy is listening, any number of signals ends in status 0 and no output. (A signal that arrives while the
+  the proxy is listening, any number of signals ends in status 0 and no output (status 1 only if an accept loop was
+  lost at the same moment: a failure that has happened is reported). (A signal that arrives while the
   interpreter is still starting, before the handlers exist, gets the default action: status -15 or -2, or a
   `KeyboardInterrupt` traceback.)
 * **Authentication is opt-in and only via RFC 1929.** `--auth` and `--version` are the only flags beyond the three

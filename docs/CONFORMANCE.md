@@ -101,6 +101,7 @@ credentials fail 29 and 3 tests. M1.7 added the one-sided zero-length cases and 
 
 ## Not checked
 
-Scoped IPv6 (`fe80::1%eth0`) beyond the unit tests; a large payload after an error reply (a TCP RST could pre-empt the
+Scoped IPv6 (`fe80::1%eth0`) beyond the unit tests and the resolved-scope tests in `test_hardening` (M4.5: the
+scope id reaches the socket's connect; a real link-local target was connected once by hand on Linux); a large payload after an error reply (a TCP RST could pre-empt the
 reply; none seen with 500 bytes); real clients (curl, browsers, ssh); Python 3.6; the test column was matched by name,
 and the checker did not run the suite.

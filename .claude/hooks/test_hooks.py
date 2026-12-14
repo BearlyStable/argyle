@@ -1,4 +1,4 @@
-"""Tests for the Claude Code hooks in this directory (run by `make check`).
+"""Tests for the Claude Code hooks in this directory (run by `make check` and by the CI job "Claude Code hooks").
 
     python3 -m unittest discover -s .claude/hooks -t .claude/hooks
 """
@@ -82,6 +82,56 @@ class GuardGitTests(unittest.TestCase):
         "git commit -m 'unbalanced",
     ]
 
+    # Command boundaries (M4.10). The guard only parses these strings; no test here runs a command.
+    SEPARATED = [
+        "git push \\\n  --force",  # a continued line is one command
+        "git commit -m ';' --no-verify",  # a quoted ';' is data, not a separator
+        "git commit -m 'a\nb' -n",  # so is a quoted newline: the command goes on after it
+        "git push 2>&1 -f",  # the '&' of a redirection is not a separator
+        "git push origin main >/dev/null 2>&1 --force",
+        "git push &>/dev/null --force",
+        ">out.txt git push -f",
+        "if git push -f; then echo ok; fi",
+        "if true\nthen\n  git push -f\nfi",
+        "while false; do git push --force; done",
+        "! git push -f",
+        "{ git push -f; }",
+        "echo `git push -f`",
+        "echo $(git push -f)",
+        "git status &\ngit push -f",
+        "bash -c -x 'git push -f'",
+        "bash <<EOF\ngit push -f\nEOF",  # a here-document is the script of a shell that reads stdin
+        "sh <<'EOF'\necho hi\n\ngit push --force\nEOF",
+        "bash <<< 'git push -f'",
+        "bash -c $'echo hi\\ngit push -f'",
+        "git push -f\necho 'unbalanced",  # the shell runs the first line before it fails on the second
+        "git commit -m $(date) -n",  # a substitution is part of its word: the command goes on after it
+        "git commit -F <(echo msg) -n",
+        "echo \"$(git push -f)\"",  # substitutions run inside double quotes
+        "echo \"`git push -f`\"",
+        "cat <<EOF\n$(git push -f)\nEOF",  # and inside a here-document whose delimiter is not quoted
+        "eval eval eval eval git push -f",  # nested deeper than the guard follows: blocked, not waved through
+    ]
+
+    # Quoted multi-line data, comments and here-document bodies are not commands.
+    QUOTED_DATA = [
+        "git commit -m 'Block force pushes\n\ngit push --force is refused now.'",
+        "git commit -m \"Subject\n\ngit commit -n skips the hooks\"",
+        "git commit -m \"$(cat <<'EOF'\nBlock force pushes\n\ngit push --force and git commit -n are refused\nEOF\n)\"",
+        "git commit -m \"$(cat <<'EOF'\nQuote \"-n\" (and close a paren))\n\ngit push --force\nEOF\n)\"",
+        "cat <<'EOF'\n$(git push -f)\nEOF",  # a quoted delimiter: the body is not expanded
+        "echo '$(git push -f)' \"\\$(git push -f)\"",
+        "git commit -F - <<EOF\ngit push --force is refused\nEOF",
+        "cat <<'EOF' > notes.txt\ngit push -f\nEOF\ngit status",
+        "cat <<-EOF\n\tgit push -f\n\tEOF\necho done",
+        "cat <<A <<B\ngit push -f\nA\ngit commit -n -m x\nB",
+        "git commit -m 'a; git push -f' && echo 'b && git push --force'",
+        "git log --oneline -n 5  # not --force",
+        "echo one\necho two\ngit status",
+        "git push origin main 2>&1 | tail -n 3",
+        "git commit -m x <<< 'git push -f'",
+    ]
+
     def test_hook_skipping_and_force_pushing_commands_are_blocked(self):
         for command in self.BLOCKED:
             with self.subTest(command=command):
@@ -92,16 +142,37 @@ class GuardGitTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIsNone(guard_git.reason_to_block(command))
 
+    def test_a_blocked_command_on_a_later_line_is_blocked(self):
+        """A newline ends a command like ';' does (M4.10: the parser used to drop newlines, so the second line
+        read as more arguments of the first)."""
+        for command in self.BLOCKED:
+            for text in ("true\n" + command, "make check\n\n    " + command + "\n", "echo 'one\ntwo'\n" + command,
+                         "cat <<EOF\nnotes\nEOF\n" + command, "# don't\n" + command):
+                with self.subTest(text=text):
+                    self.assertIsNotNone(guard_git.reason_to_block(text))
+
+    def test_separators_and_redirections_are_command_boundaries_where_the_shell_has_them(self):
+        for command in self.SEPARATED:
+            with self.subTest(command=command):
+                self.assertIsNotNone(guard_git.reason_to_block(command))
+
+    def test_quoted_multiline_data_and_here_documents_are_not_commands(self):
+        for command in self.QUOTED_DATA:
+            with self.subTest(command=command):
+                self.assertIsNone(guard_git.reason_to_block(command))
+
     def run_hook(self, payload):
         return subprocess.run([sys.executable, os.path.join(HERE, "guard_git.py")], input=payload,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                               timeout=30)
 
     def test_the_hook_exits_2_with_a_reason_for_a_blocked_command(self):
-        result = self.run_hook(json.dumps({"tool_input": {"command": "git push -f"}}))
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("force-push", result.stderr)
-        self.assertEqual(result.stdout, "")
+        for command in ("git push -f", "git status\ngit push -f"):
+            with self.subTest(command=command):
+                result = self.run_hook(json.dumps({"tool_input": {"command": command}}))
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("force-push", result.stderr)
+                self.assertEqual(result.stdout, "")
 
     def test_the_hook_is_silent_for_allowed_and_malformed_input(self):
         for payload in (json.dumps({"tool_input": {"command": "git status"}}), "not json", "[1, 2]",

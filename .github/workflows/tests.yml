@@ -10,6 +10,8 @@
 # -W error cannot fail a test for a warning raised in a finalizer (an unclosed socket found by the garbage
 # collector, a coroutine never awaited): Python prints "Exception ignored ..." and the run still passes, so every
 # job runs the suite through tests/leakgate.py, which also fails on that line.
+# The Claude Code hooks in .claude/hooks/ have their own tests, outside tests/; the hooks job runs them as
+# make check does. Actions are pinned to the commit of a release tag (in the comment, which Dependabot updates).
 name: tests
 
 on:
@@ -40,7 +42,7 @@ jobs:
           - python: "3.10"
             flags: "-X dev -W error"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Run the test suite
@@ -58,10 +60,10 @@ jobs:
       matrix:
         python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - name: Run the test suite
@@ -78,10 +80,10 @@ jobs:
       matrix:
         python: ["3.10", "3.11", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - name: Run the test suite
@@ -89,13 +91,24 @@ jobs:
         run: |
           python tests/leakgate.py python -X dev -W error -m unittest discover -s tests -t . -v
 
+  hooks:
+    name: Claude Code hooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the hook tests
+        run: python3 -B -m unittest discover -s .claude/hooks -t .claude/hooks -v
+
   release-version:
     name: Tag matches --version
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Compare the tag with proxy.py --version

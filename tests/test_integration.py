@@ -695,6 +695,126 @@ class ShutdownTests(IntegrationTestCase):
         for reader in (handshaking_reader, connecting_reader):
             self.assertEqual(await read_all(reader, timeout=3, allow_reset=True), b"")
 
+    @async_test
+    async def test_stop_twice_in_a_row_is_quick_and_leaves_nothing_behind(self):
+        """A second stop() right after the first (live tunnels the first time, nothing the second) returns
+        at once; afterwards nothing is accepted, nothing is counted and no accept task is left running."""
+        target = await self.start_target(silent)
+        server = await self.start_proxy()
+        for _ in range(2):
+            await self.socks_connect(server, "127.0.0.1", target.port)
+        await wait_until(lambda: server.active_connections == 2, what="two tunnels")
+        loop = asyncio.get_event_loop()
+        started = loop.time()
+        await asyncio.wait_for(server.stop(), 5)
+        await asyncio.wait_for(server.stop(), 5)
+        self.assertLess(loop.time() - started, 2.0)
+        self.assertEqual(server.active_connections, 0)
+        # _accept_tasks is empty where asyncio's server accepts (the attribute may go away with that path)
+        self.assertTrue(all(task.done() for task in getattr(server, "_accept_tasks", [])))
+        with self.assertRaises(ConnectionRefusedError):
+            await asyncio.open_connection("127.0.0.1", server.port)
+
+    @async_test
+    async def test_the_port_can_be_bound_again_right_after_stop(self):
+        """Once stop() has returned, with tunnels that were live, the listening socket is really closed:
+        another socket takes the same port and is the one that answers a new connection."""
+        target = await self.start_target(silent)
+        server = await self.start_proxy()
+        port = server.port
+        for _ in range(2):
+            await self.socks_connect(server, "127.0.0.1", target.port)
+        await wait_until(lambda: server.active_connections == 2, what="two tunnels")
+        await asyncio.wait_for(server.stop(), 5)
+        again = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if os.name == "posix":  # connections of the old listener may sit in TIME_WAIT
+                again.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            again.bind(("127.0.0.1", port))
+            again.listen(1)
+            _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 5)
+            writer.close()
+        finally:
+            again.close()
+
+    @async_test
+    async def test_stop_returns_only_after_every_client_was_cleaned_up(self):
+        """The moment stop() returns every client task has ended and was forgotten (a client that
+        swallows several cancellations included), and the proxy's side of every socket is closed."""
+        target = await self.start_target(silent)
+        server = await self.start_proxy(idle_timeout=60)
+        swallowed = []
+        entered = asyncio.Event()
+        real_connect = proxy.connect_upstream
+
+        async def swallowing_connect(host, port, timeout=proxy.CONNECT_TIMEOUT):
+            if port != 9:
+                return await real_connect(host, port, timeout)
+            entered.set()
+            for _ in range(3):
+                try:
+                    await asyncio.sleep(30)  # a connect in progress when stop() cancels
+                except asyncio.CancelledError:
+                    swallowed.append(True)  # what wait_for() does on 3.8-3.11 in the unlucky case
+            return await real_connect(host, target.port, timeout)  # ...and the task carries on
+
+        clients = []
+        with mock.patch.object(proxy, "connect_upstream", swallowing_connect):
+            for _ in range(3):
+                reader, writer, reply = await self.socks_connect(server, "127.0.0.1", target.port)
+                self.assertEqual(reply.rep, 0)
+                clients.append(reader)
+            idle_reader, _ = await self.open_client(server)  # still in the handshake
+            clients.append(idle_reader)
+            reader, writer = await self.open_client(server)
+            await greet(reader, writer)
+            writer.write(connect_request("127.0.0.1", 9))
+            await writer.drain()
+            swallowing_reader = reader
+            await asyncio.wait_for(entered.wait(), 5)
+            await wait_until(lambda: len(target.connections) == 3, what="three connections at the target")
+            self.assertEqual(server.active_connections, 5)
+            loop = asyncio.get_event_loop()
+            started = loop.time()
+            await asyncio.wait_for(server.stop(), 10)
+            elapsed = loop.time() - started
+            # Straight after the return, with no loop iteration in between:
+            self.assertEqual(swallowed, [True, True, True])
+            self.assertLess(elapsed, 5.0)
+            self.assertEqual(server.active_connections, 0)
+            self.assertEqual([t for t in pending_tasks() if proxy.__file__ in repr(t)], [])
+        for reader in clients:  # the proxy's end of each client socket is closed
+            self.assertEqual(await read_all(reader, timeout=3, allow_reset=True), b"")
+        # the one that swallowed its cancellations got through to the target before it was ended
+        answer = await read_all(swallowing_reader, timeout=3, allow_reset=True)
+        self.assertIn(answer[:2], (b"", b"\x05\x00"))
+        for conn in target.connections:  # ... and of each upstream socket
+            await asyncio.wait_for(conn.eof.wait(), 3)
+
+    @async_test
+    async def test_stop_cancels_the_accept_loops_before_closing_the_listeners(self):
+        """An accept loop is cancelled while its listening socket is still open, so it never runs on a
+        closed socket (Python 3.6 left the reader of a cancelled sock_accept registered)."""
+        seen = []
+        running = []
+        real = proxy.Socks5Server._accept_loop
+
+        async def spy(self_, listener):
+            running.append(listener)
+            try:
+                await real(self_, listener)
+            except asyncio.CancelledError:
+                seen.append(listener.fileno() != -1)  # -1: already closed
+                raise
+
+        with mock.patch.object(proxy.Socks5Server, "_accept_loop", spy):
+            server = await self.start_proxy()
+        if not getattr(server, "_accept_tasks", None):
+            self.skipTest("asyncio's server accepts on this path: there are no accept loops")
+        await wait_until(lambda: len(running) == len(server._accept_tasks), what="the accept loops to run")
+        await asyncio.wait_for(server.stop(), 5)
+        self.assertEqual(seen, [True] * len(server._accept_tasks))
+
 
 class AuthTests(IntegrationTestCase):
 

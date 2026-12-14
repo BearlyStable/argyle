@@ -5,12 +5,14 @@ no AsyncMock, no asyncio.run).
 """
 
 import asyncio
+import contextlib
 import logging
 import os
 import signal
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -20,7 +22,8 @@ import proxy  # noqa: E402  (must come after the path adjustment above)
 
 __all__ = ["proxy", "ROOT", "AsyncTestCase", "FakeReader", "FakeWriter", "WINDOWS", "GRACEFUL_STOP",
            "STOP_SIGNAL_PAIRS", "popen_kwargs", "signal_name", "send_stop", "send_late_signal",
-           "stop_signals_of_this_process", "scaled"]
+           "stop_signals_of_this_process", "scaled", "ISOLATED_VARIABLES", "child_env", "isolated_environ",
+           "isolate_environment"]
 
 WINDOWS = sys.platform == "win32"
 
@@ -33,6 +36,57 @@ TIME_SCALE = float(os.environ.get("PROXY_TEST_TIME_SCALE", "1"))
 
 def scaled(seconds):
     return seconds * TIME_SCALE
+
+
+# --- the environment a test starts from ---------------------------------------------------------------
+#
+# Whatever the person running the suite has exported must not decide whether a test passes. These variables
+# change what the proxy, argparse or the interpreter do, and a test that needs one sets it itself:
+#
+# * SOCKS5_USER, SOCKS5_PASS: the proxy's credentials. Exported (even empty) without --auth they make every
+#   start a usage error (exit 2), so main() never reaches the code a test is about.
+# * PYTHONWARNINGS, PYTHONDEVMODE, PYTHONASYNCIODEBUG: warnings and asyncio debug output on a child's stderr,
+#   which tests of "silent by default" compare byte for byte.
+# * FORCE_COLOR, NO_COLOR, PYTHON_COLORS: argparse colours --help and usage errors (Python 3.14) when they
+#   say so, even into a pipe or a StringIO; the tests match the plain text.
+#
+# Deliberately kept: PATH, SYSTEMROOT and the like (a child needs them, on Windows to start at all), PYTHONPATH and
+# PYTHONHOME (some installations find the standard library through them), TERM and COLUMNS (only a test of
+# the help text or the --version line depends on the width, and it sets COLUMNS itself),
+# PROXY_TEST_TIME_SCALE (the suite's own knob).
+
+ISOLATED_VARIABLES = ("SOCKS5_USER", "SOCKS5_PASS", "PYTHONWARNINGS", "PYTHONDEVMODE", "PYTHONASYNCIODEBUG",
+                      "FORCE_COLOR", "NO_COLOR", "PYTHON_COLORS")
+
+
+def child_env(**extra):
+    """The environment for a proxy subprocess: a copy of this process's without ``ISOLATED_VARIABLES``, plus ``extra``."""
+    env = dict(os.environ)
+    for name in ISOLATED_VARIABLES:
+        env.pop(name, None)
+    env.update(extra)
+    return env
+
+
+@contextlib.contextmanager
+def isolated_environ(**values):
+    """``os.environ`` without ``ISOLATED_VARIABLES`` (plus ``values``) for the block; the caller's is restored after it.
+
+    For tests that run proxy code in this process: main() and _parse_args() read the credentials, argparse
+    reads the colour settings.
+    """
+    with mock.patch.dict(os.environ):
+        for name in ISOLATED_VARIABLES:
+            os.environ.pop(name, None)
+        os.environ.update(values)
+        yield
+
+
+def isolate_environment(test):
+    """Run ``test`` (a TestCase) inside ``isolated_environ()`` until its cleanups run; call it from setUp."""
+    manager = isolated_environ()
+    manager.__enter__()
+    test.addCleanup(manager.__exit__, None, None, None)
 
 
 # --- starting and stopping proxy.py subprocesses, on POSIX and on Windows ---------------------------

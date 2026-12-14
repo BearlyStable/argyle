@@ -58,16 +58,37 @@ a file there.
 - After every edit of `proxy.py` or `tests/*.py` with the Edit or Write tool, a hook checks that the file compiles
   and runs the static Python 3.6 guards (`tests/test_compat.py`, a few seconds). Failure goes back to the agent that
   made the edit. Edits made through Bash (`sed -i`, heredocs) do not trigger it; `make check` and the pre-commit
-  hook catch those later. The static guards cannot prove 3.6 compatibility (an f-string `{x=}` passes them): only
-  `make py36` or CI can.
-- Before every Bash command, `.claude/hooks/guard_git.py` splits the command line with `shlex` and blocks git
-  commits that skip the hooks (`-n` in any short-option group, any abbreviation of `--no-verify`,
-  `-c core.hooksPath=...`) and force-pushes (`-f`, `--force*`, `--mirror`, `+refspec`), also inside `sh -c '...'`.
-  Glob permission rules alone cannot do this; they missed `git commit -n` and `--force-with-lease`. Its tests run
-  in `make check`.
-- Allowed without asking: `make` targets, `unittest` runs, read-only git. Asked: `git push`, `git reset --hard`,
-  `git clean`, `rm -rf`. Denied by rule: reading `.env`, SSH keys and Claude credentials with the Read tool (a
-  `cat` through Bash is asked, not denied).
+  hook catch those later. The static guards cannot prove 3.6 compatibility (`continue` inside `finally`, or a 3.7
+  function they do not list such as `contextlib.nullcontext()`, passes them): only `make py36` or CI can.
+- Before every Bash command, `.claude/hooks/guard_git.py` reads the command line the way a POSIX shell splits it
+  and blocks git commits that skip the hooks (`-n` in any short-option group, any abbreviation of `--no-verify`,
+  `-c core.hooksPath=...`) and force-pushes (`-f`, `--force*`, `--mirror`, `+refspec`). Glob permission rules
+  alone cannot do this; they missed `git commit -n` and `--force-with-lease`. Its tests run in `make check` and in
+  the CI job "Claude Code hooks". What it reads:
+  - Unquoted `;`, `&`, `&&`, `|`, `||`, `|&`, `(`, `)` and newlines end a command. Quotes (`'...'`, `"..."`,
+    `$'...'`), backslashes, line continuations and `#` comments are honoured, so a quoted newline or `;` (a
+    multi-line commit message) is data, and a redirection such as `2>&1` is not a separator.
+  - Reserved words (`if`, `then`, `do`, `!`, `{` ...) and the wrappers `env`, `command`, `exec`, `nohup`, `time`
+    and `sudo` in front of a command are skipped.
+  - The commands inside `$(...)`, backquotes and `<(...)` are checked wherever they stand, also inside double
+    quotes and in a here-document whose delimiter is not quoted, because the shell runs them there too.
+  - Here-document and here-string bodies are data (`git commit -F - <<EOF`), unless a shell reads its script from
+    them (`bash <<EOF`). The scripts of `sh -c`, `bash -lc` and the like and of `eval` are checked the same way;
+    more than three levels of them inside each other are blocked, not waved through.
+
+  Its limits: it expands nothing, so it does not see a command built from variables (`$g push -f`, `git push
+  $FLAGS`), shell aliases or functions, or a git alias (`git config alias.p 'push -f'`). It does not see a
+  script piped into a shell (`echo ... | sh`) or read from a file (`sh script.sh`, a Makefile), or git started by
+  another program (`xargs`, `find -exec`, `timeout`, `python -c` ...) or by a wrapper with options (`env -i`,
+  `sudo -u x`). A `)` that does not close anything inside `$(...)` (a `case` pattern) or a separator inside
+  `${...}` can make it misread the rest of the line. An unterminated quote takes the rest of the text as one word
+  (the lines before it are still checked). It is a guard against mistakes, not a sandbox.
+- Allowed without asking: `make` targets, `unittest` runs, read-only git (`git status`, `git diff`, `git log`,
+  `git show`); an `ask` rule takes `--output` (writes a file) out of the last three. Asked: `git push`,
+  `git reset --hard`, `git clean`, `git checkout -- ...`, `git checkout .`, `git restore`, `rm -rf` and the
+  spellings `-fr`, `-Rf`, `-fR`, `-r`, `-R`. Rules match the command as written (after Claude Code splits compound
+  commands and strips a few wrappers): `rm -r -f` or `/bin/rm -rf` is not matched. Denied by rule: reading `.env`,
+  SSH keys and Claude credentials with the Read tool (a `cat` through Bash is asked, not denied).
 - `make hooks` makes git run `make check` before every commit (this clone only), on the staged content exported to
   a temporary directory, so unstaged edits cannot make a broken commit pass.
 - The "Can edit" column above is enforced by each agent's instructions and tool list, not by a permission rule.

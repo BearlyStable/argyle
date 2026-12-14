@@ -1,7 +1,10 @@
 # Roadmap
 
-Last reviewed: 2026-12-02. Process and agents: [`docs/TEAM.md`](docs/TEAM.md). Constraints: [`CLAUDE.md`](CLAUDE.md).
+Last reviewed on 2026-12-14. See [the team workflow](docs/TEAM.md) and [project constraints](CLAUDE.md).
 Tick an item only with evidence in the repo (a commit, a test, a file); `docs-keeper` checks that.
+
+**Start with [the 2.0.0 code review](#m4-review-of-200).** Keep test listeners on loopback (M4.1) and reject
+empty credential variables when authentication is off (M4.2). The dated audits below describe earlier results.
 
 ## Goals and non-goals
 
@@ -171,6 +174,89 @@ only with a concrete user need.
   f9ff813 (tag run 49122357312: all 15 jobs green, including "Tag matches --version"), and the GitHub release
   "proxy.py 2.0.0" with `proxy.py` and `proxy.py.sha256` (downloaded again and checked against the tag). `v1.0.0` already exists at cdb074b (2026-10-09) and is not moved.
 
+## M4 Review of 2.0.0
+
+Reviewed the changes Claude co-authored through `e0c9acf` against the README and the initial commit
+`8498355`. Items marked *inherited* were already present in that commit.
+On Linux with CPython 3.14.10, `make check` passed and `make strict` ran 348 tests with two Windows-only
+skips and no failures. The review also used isolated stubs. Windows and the other Python versions
+were not rerun. Keep the single file, standard library and silent defaults.
+
+### Fix first
+
+- [ ] **M4.1 Keep the test suite on loopback (G7).** [The new accept tests](tests/test_accept.py#L295)
+  start unauthenticated servers on all interfaces with `""` and `None`. The older
+  [CLI warning test](tests/test_cli.py#L476) briefly does the same with `0.0.0.0`. Other hosts could use
+  the proxy during those tests even though the test clients only dial loopback. Use fake bound addresses
+  to test wildcard warnings and return `127.0.0.1` and `::1` from a stub resolver for real two-family tests.
+  Cover the control and bind-conflict sockets too. Verify that every real TCP listener in the suite,
+  including subprocesses, binds only to loopback and that the warning and bind rollback tests still work.
+- [ ] **M4.2 Distinguish unset credentials from empty values (G5, inherited).**
+  Without `--auth`, [`_parse_args`](proxy.py#L713) returned `credentials=None` when `SOCKS5_USER`,
+  `SOCKS5_PASS` or both were present but empty, with no other credentials set. This allows unauthenticated
+  startup where the README promises exit 2. Check for variable presence and test rejection before any bind.
+  Keep the 1–255 byte checks with `--auth` and the open loopback default when both variables are absent.
+  Call out the change for launch scripts that export empty placeholders.
+
+### Reliability and compatibility
+
+- [ ] **M4.3 Notice a failed accept task (G6).** [`start`](proxy.py#L517) stores each accept task but
+  [`_run`](proxy.py#L749) only waits for a signal. Injecting a `RuntimeError` into `sock_accept` on the
+  Windows path under Linux ended the only accept task while the process kept waiting. Observe task
+  completion, report unexpected failures in verbose mode and exit nonzero if no listener can serve.
+  Test one failed listener alongside a healthy one, loss of the last listener and normal cancellation.
+  Keep the existing retry policy for transient errors. Resolve this before any switch to that path on Linux (M1.17).
+- [ ] **M4.4 Honour stop signals during startup (G6, inherited).** With `server.start()` held pending,
+  invoking the registered stop callback left [`_run`](proxy.py#L728) blocked until startup completed.
+  The [stuck resolver test](tests/test_hardening.py#L915) covers an upstream lookup after startup.
+  Race listener startup against the stop event and clean up both tasks and any partially bound sockets.
+  A stalled bind-address lookup plus a stop signal should exit promptly and silently with status 0.
+  A genuine bind failure should still exit 1.
+- [ ] **M4.5 Preserve IPv6 interface selection (G1, inherited).** [`connect_upstream`](proxy.py#L305)
+  slices each resolved address to two fields. When a stub returned `('fe80::1', 123, 0, 7)`, the connector
+  received only `('fe80::1', 123)`, losing the interface for a link-local address. Extend the
+  [zero-scope test](tests/test_protocol.py#L905) with two scopes for the same address. Pass each scope to
+  its connection attempt. Retain the shared deadline, error ranking and current wire reply format.
+- [ ] **M4.6 Make `--version` stable for scripts (G8).** `COLUMNS=12 python3 proxy.py --version` printed
+  two lines. [The tests](tests/test_cli.py#L517) force a wide terminal while the
+  [release job](.github/workflows/tests.yml#L101) compares one exact line. Emit the version independently
+  of help wrapping. Check narrow and wide terminals, file and stdin invocation, empty stderr and exit 0.
+
+### Refactoring and test coverage
+
+- [ ] **M4.7 Share task cleanup within [`Socks5Server`](proxy.py#L545).** The two accept paths each
+  register and discard client tasks. [`stop`](proxy.py#L569) repeats the 20-round cancellation loop.
+  Extract task tracking with an explicit cleanup callback and one bounded cancellation helper. Keep
+  ownership of raw sockets and stream writers distinct. Run the pre-start cancellation, repeated stop,
+  swallowed cancellation and port-reuse tests on both paths where applicable.
+- [ ] **M4.8 Separate network failures from internal errors (G7).** An injected `RuntimeError` in
+  [`connect_upstream`](proxy.py#L638) produced only an INFO record. [`_serve_accepted`](proxy.py#L556)
+  discards the same exception during stream setup. Both escape the [test error collector](tests/support.py#L111).
+  Keep expected disconnects quiet and log unexpected errors at ERROR with safe context. Extend the
+  [connect](tests/test_protocol.py#L1269) and [stream setup](tests/test_accept.py#L477) tests to check
+  the log level, socket cleanup and unchanged numeric replies. Preserve cancellation and default silence.
+- [ ] **M4.9 Isolate test environments (G7, inherited).** [CLI subprocesses](tests/test_cli.py#L42) and
+  [hardening subprocesses](tests/test_hardening.py#L516) each clean the environment separately.
+  [In-process tests](tests/test_hardening.py#L639) inherit it. With `SOCKS5_USER=fixture`,
+  `MainInProcessTests.test_an_unexpected_startup_error_exits_1_silently` raised `SystemExit(2)` before
+  reaching its stub. Share a helper in `tests/support.py` and restore the caller's environment afterwards.
+  Verify with either credential exported and with the colour settings from M0.8.
+- [ ] **M4.10 Cover multiline commands in the Git hook (G7).** [`_words`](.claude/hooks/guard_git.py#L31)
+  drops newlines before `_simple_commands` can see them. The first blocked fixture in
+  [`test_hooks.py`](.claude/hooks/test_hooks.py) passed the guard when placed on the second line of a
+  string. Test command boundaries and quoted multiline data without executing the commands. Describe
+  the hook's parsing limits in `docs/TEAM.md`. Run the hook tests in one CI job too, since CI
+  currently discovers only `tests/` and the hooks run separately under `make check`.
+
+### Optional features for owner review
+
+These are proposals. M2 and the decisions on packaging, wildcard listeners and timeout flags still stand.
+
+| Candidate | User need | Acceptance criteria if approved |
+|-----------|-----------|---------------------------------|
+| **F1. Report bound addresses on request** | With `--port 0`, a launcher must parse verbose logs to learn the assigned ports. [`server.port`](proxy.py#L516) exposes only the first one. | An opt-in startup report lists every bound address and port once after successful startup. Test multiple addresses, a failed bind with no report, and unchanged default silence. |
+| **F2. Validate configuration without listening** | A deployment script cannot check the final arguments and credential environment without starting the proxy. | A proposed `--check-config` uses the same validation as startup, exits 0 or 2, never prints secrets and performs no DNS lookup or bind. Document that it cannot check port availability. |
+
 ## Decisions
 
 | Date | Decision | Reason |
@@ -192,3 +278,7 @@ only with a concrete user need.
 | 2026-12-13 | Windows needs Python 3.10+ (was 3.8+); the Windows CI job runs 3.10, 3.11, 3.14, 3.15 | Owner, after the leak gate's first Windows run: on 3.8 and 3.9 the Proactor transport ignores `abort()` after `close()` (fixed in CPython 3.10), so `close_writer()` cannot drop data for a peer that stopped reading and its socket stays open. Both versions are past end of life, and 2.0.0 is a major release anyway (M1.18) |
 | 2026-12-13 | 2.0.0 keeps one process per address family: no option to listen on IPv4 and IPv6 at once, `--host '*'` stays undocumented | Owner, before the `v2.0.0` tag: run two processes (`--host 0.0.0.0`, `--host ::`) if both are needed; an explicit option can come later in a minor release without breaking anything |
 | 2026-12-13 | No PyPI package: PR #3 (`packaging-pypi`, 9d5ff4b: `pyproject.toml` and a publishing workflow) closed without merging; the branch was deleted the same day, the commit stays in PR #3 (`refs/pull/3/head`) | Owner: a package conflicts with "one file, nothing to install", and the single file is already published as the asset of each GitHub release, with its SHA-256 |
+| 2026-12-14 | M4.3: an accept loop that ends outside `stop()` (any non-`OSError`, or a cancellation not made by `stop()`) closes every listener and the proxy exits with status 1, the status of a failed start; reported at ERROR with `--verbose` only. Non-`OSError`s from accept are not retried (this includes a one-off `MemoryError` that asyncio's server would survive); the `OSError` retry policy is unchanged, so an `OSError` that never stops is retried forever | Owner, after the design review: the first choice (keep serving on the other listener, exit 0) freed the dead listener's port while the proxy looked healthy (another local process bound it and took a client in a test), was invisible in silent mode, and differed from startup, where one bind conflict fails the whole start. Rejected: keep serving with a later exit 1 (port still freed), a new exit status 3 (one more number for the same advice) |
+| 2026-12-14 | M1.17: the proxy's own accept loop (`_listen`, `_accept_loop`) on every platform; `asyncio.start_server()` is no longer used. After an out-of-resources error the loop retries when a client connection closes, at the latest after `ACCEPT_RETRY_DELAY` | Owner. Measured on Linux (3.14): under sustained descriptor exhaustion asyncio's server climbed to a full CPU core within about 3 minutes in silent mode and wrote about 5,500 tracebacks per second with `--verbose`; the own loop makes 1 attempt per second at 0 % CPU and, with the early retry, answered a new client 0.02 s after a descriptor was freed (14 to 55 s before). Rejected: own loop on Linux only (macOS has the same asyncio code, two paths stay), documenting it (contradicts G6), patching asyncio internals. Known cost: bursts of about 1,000 simultaneous connects overflow the 100-connection backlog more often; no fallback path; macOS has no CI |
+| 2026-12-14 | The next release is 2.1.0 | Owner: M4.2 (empty credential variables are a usage error) and M1.17 (the accept implementation on Linux and macOS) are changes a user can notice, without removing documented behaviour |
+| 2026-12-14 | F1 (report the bound addresses on request) is approved for design and implementation; F2 (`--check-config`) is not started | Owner. F1 is opt-in output the user asks for, so it keeps "silent by default"; the option's name and format come from the design and its review |

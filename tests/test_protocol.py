@@ -14,6 +14,7 @@ import errno
 import hmac
 import io
 import itertools
+import logging
 import os
 import random
 import socket
@@ -22,7 +23,7 @@ import time
 import unittest
 from unittest import mock
 
-from tests.support import proxy, AsyncTestCase, FakeReader, FakeWriter
+from tests.support import proxy, AsyncTestCase, FakeReader, FakeWriter, isolate_environment, isolated_environ
 
 
 # ---------------------------------------------------------------------------
@@ -124,16 +125,6 @@ class HandlerWriter(FakeWriter):
     @property
     def transport_closed(self):
         return self.transport.close_calls > 0
-
-
-@contextlib.contextmanager
-def environ(**values):
-    """Replace SOCKS5_USER / SOCKS5_PASS in os.environ for the duration of the block."""
-    with mock.patch.dict(os.environ):
-        for key in ("SOCKS5_USER", "SOCKS5_PASS"):
-            os.environ.pop(key, None)
-        os.environ.update(values)
-        yield
 
 
 class ProtocolTestCase(AsyncTestCase):
@@ -903,11 +894,31 @@ class ConnectUpstreamTests(ProtocolTestCase):
         self.assertEqual(kwargs.get("limit"), proxy.BUFFER_SIZE)
 
     def test_ipv6_sockaddr_four_tuple_is_unpacked(self):
-        """An IPv6 result (host, port, flowinfo, scope) is connected by host and port only."""
+        """An IPv6 result (host, port, flowinfo, scope) with scope 0 is connected by host and port only:
+        no zone is added, so asyncio connects to the literal without another name lookup."""
         network = ScriptedNetwork([addrinfo("2001:db8::1", 443)])
         self.connect(network, port=443)
         host, port, _ = network.connect_calls[0]
         self.assertEqual((host, port), ("2001:db8::1", 443))
+
+    def test_each_scope_of_a_link_local_address_is_kept_for_its_attempt(self):
+        """M4.5: the same link-local address on two interfaces (scope ids 7 and 9) is two candidates, and each
+        attempt connects with its own scope (as a numeric zone, fe80::1%7) instead of losing it; the first
+        failing falls through to the second as with any two addresses."""
+        infos = [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("fe80::1", 123, 0, scope))
+                 for scope in (7, 9)]
+        network = ScriptedNetwork(infos, {"fe80::1%7": OSError(errno.ENETUNREACH, "unreachable")})
+        result = self.connect(network, port=123)
+        self.assertEqual([call[:2] for call in network.connect_calls], [("fe80::1%7", 123), ("fe80::1%9", 123)])
+        self.assertIs(result, network.pairs["fe80::1%9"])
+
+    def test_a_host_that_already_names_its_zone_is_not_given_a_second_one(self):
+        """Python 3.6 formats a scoped address with its zone (fe80::1%eth0) next to the numeric scope id:
+        that string is used as it is, not turned into fe80::1%eth0%2."""
+        infos = [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("fe80::1%eth0", 123, 0, 2))]
+        network = ScriptedNetwork(infos)
+        self.connect(network, port=123)
+        self.assertEqual([call[:2] for call in network.connect_calls], [("fe80::1%eth0", 123)])
 
     def test_next_address_is_tried_after_a_failure(self):
         """First candidate fails (ENETUNREACH): the second one's connection is returned."""
@@ -1170,6 +1181,134 @@ def raising(exc):
     return stub
 
 
+class _Records(logging.Handler):
+    def __init__(self):
+        logging.Handler.__init__(self, level=logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+@contextlib.contextmanager
+def logged(name="socks5"):
+    """Every record the named logger emits inside the block, DEBUG up, as a list.
+
+    Unlike assertLogs() it does not fail when nothing is logged (a test of "this was not logged"), and it leaves
+    propagation alone, so an ERROR record still reaches the test case's collector and fails the test.
+    """
+    handler, logger = _Records(), logging.getLogger(name)
+    previous = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        yield handler.records
+    finally:
+        logger.setLevel(previous)
+        logger.removeHandler(handler)
+
+
+class InternalErrorLoggingTests(ProtocolTestCase):
+    """What _serve() logs when connecting fails: a network failure is routine (INFO), anything else is a bug (ERROR).
+
+    The reply to the client is the same either way (the REP table of rep_for_exception()); only the log record
+    differs. Expected failures: OSError (refused, timed out, unreachable, resolver errors), a timeout, and
+    UnicodeError (a name that cannot be IDNA-encoded). Anything else raised by the connect step is
+    an internal error and must not look like an ordinary disconnect in the log.
+    """
+
+    TARGET = ("203.0.113.9", 80)
+
+    def serve_connect(self, exc, writer=None):
+        """Run one client whose connect step raises ``exc``; returns (writer, relay_calls)."""
+        relay_calls = []
+
+        async def connect_stub(host, port, timeout=None):
+            raise exc
+
+        async def relay_stub(*args):
+            relay_calls.append(args)
+            return 0, 0, "closed"
+
+        writer = writer or HandlerWriter()
+        server = proxy.Socks5Server()
+        with mock.patch.object(proxy, "connect_upstream", connect_stub), mock.patch.object(proxy, "relay", relay_stub):
+            self.run_async(server._serve(FakeReader(greeting(0) + ipv4_request(*self.TARGET)), writer))
+        return writer, relay_calls
+
+    def test_an_internal_error_while_connecting_is_logged_at_error_with_context(self):
+        """RuntimeError, TypeError, KeyError: one ERROR record with peer, target, REP, type, traceback; REP 01 still sent."""
+        for exc in (RuntimeError(u"bug\u2028x"), TypeError(u"bug\u2028x"), KeyError(u"bug\u2028x")):
+            with self.subTest(exception=type(exc).__name__):
+                with self.assertLogs("socks5", level="ERROR") as captured:
+                    writer, relay_calls = self.serve_connect(exc)
+                self.assertEqual(len(captured.records), 1, captured.output)
+                record = captured.records[0]
+                message = record.getMessage()
+                self.assertEqual(record.levelno, logging.ERROR)
+                self.assertIn("127.0.0.1:40000", message)  # the peer (FakeWriter's default peername)
+                self.assertIn("203.0.113.9:80", message)  # the target
+                self.assertIn("REP 0x01", message)
+                self.assertIn(type(exc).__name__, message)
+                self.assertIn("u2028", message)  # escaped like every logged name (KeyError quotes its text: no exact match) ...
+                self.assertNotIn(u"\u2028", message)  # ... never the raw line separator
+                self.assertTrue(all(ord(c) < 128 for c in message), message)
+                self.assertTrue(record.exc_info and record.exc_info[0] is type(exc), record.exc_info)
+                self.assertEqual(writer.data, b"\x05\x00" + error_reply(1))
+                self.assertTrue(writer.transport_closed)
+                self.assertEqual(relay_calls, [])
+
+    def test_a_plain_value_error_while_connecting_is_still_reply_04_but_logged_at_error(self):
+        """ValueError is not a network failure (only its subclass UnicodeError is): REP 04 is unchanged, the log says ERROR."""
+        with self.assertLogs("socks5", level="ERROR") as captured:
+            writer, relay_calls = self.serve_connect(ValueError("x"))
+        self.assertEqual(len(captured.records), 1, captured.output)
+        message = captured.records[0].getMessage()
+        self.assertIn("REP 0x04", message)
+        self.assertIn("ValueError", message)
+        self.assertTrue(captured.records[0].exc_info)
+        self.assertEqual(writer.data, b"\x05\x00" + error_reply(4))
+        self.assertTrue(writer.transport_closed)
+        self.assertEqual(relay_calls, [])
+
+    def test_network_failures_stay_at_info_without_a_traceback(self):
+        """Refused, timed out, resolver, timeout, IDNA errors: one INFO line, no exc_info, nothing at ERROR; REP per table."""
+        failures = (
+            (OSError(errno.ECONNREFUSED, "refused"), 5),
+            (OSError(errno.ETIMEDOUT, "timed out"), 6),
+            (OSError("Multiple exceptions: something"), 1),  # no errno: general failure, still a network error
+            (socket.gaierror(socket.EAI_NONAME, "no such name"), 4),
+            (asyncio.TimeoutError(), 6),
+            (socket.timeout(), 6),
+            (UnicodeError("label too long"), 4),
+            (UnicodeEncodeError("idna", u"x", 0, 1, "label too long"), 4),
+        )
+        for exc, rep in failures:
+            with self.subTest(exception=repr(exc), rep=rep):
+                with logged() as records:
+                    writer, relay_calls = self.serve_connect(exc)
+                failed = [r for r in records if "connect failed" in r.getMessage()]
+                self.assertEqual([r.levelno for r in failed], [logging.INFO], [r.getMessage() for r in records])
+                self.assertIn("REP 0x%02x" % rep, failed[0].getMessage())
+                self.assertIn(type(exc).__name__, failed[0].getMessage())
+                self.assertFalse(failed[0].exc_info)
+                self.assertEqual([r for r in records if r.levelno >= logging.WARNING], [])
+                self.assertEqual(writer.data, b"\x05\x00" + error_reply(rep))
+                self.assertTrue(writer.transport_closed)
+                self.assertEqual(relay_calls, [])
+
+    def test_cancellation_while_connecting_propagates_without_a_reply_or_a_failure_record(self):
+        """A CancelledError out of the connect step is not a failed connect: nothing is written, nothing is
+        logged as a failure, the client is closed and the cancellation reaches the caller."""
+        with logged() as records:
+            writer = HandlerWriter()
+            with self.assertRaises(asyncio.CancelledError):
+                self.serve_connect(asyncio.CancelledError(), writer)
+        self.assertEqual(writer.data, b"\x05\x00")  # the method reply only, no REP
+        self.assertTrue(writer.transport_closed)
+        self.assertEqual([r.getMessage() for r in records if r.levelno >= logging.INFO], [])
+
+
 class HandlerTests(ProtocolTestCase):
     """One client, start to finish, with fake streams and stubbed connect_upstream()/relay()."""
 
@@ -1278,8 +1417,7 @@ class HandlerTests(ProtocolTestCase):
             (asyncio.TimeoutError(), 6),
             (UnicodeError("label too long"), 4),
             (OSError("Multiple exceptions: something"), 1),
-            (RuntimeError("bug"), 1),
-        )
+        )  # an internal error (RuntimeError) is in InternalErrorLoggingTests: it is logged at ERROR
         for exc, rep in failures:
             with self.subTest(exception=repr(exc), rep=rep):
                 self.relay_calls[:] = []
@@ -1292,7 +1430,9 @@ class HandlerTests(ProtocolTestCase):
         """Internal exception text stays server-side: the reply is exactly the 10-byte code reply."""
         secret = "SECRET-INTERNAL-DETAIL /etc/passwd 10.9.8.7"
         for exc in (OSError(errno.ECONNREFUSED, secret), RuntimeError(secret), socket.gaierror(-2, secret)):
-            with self.subTest(exception=type(exc).__name__):
+            with self.subTest(exception=type(exc).__name__), contextlib.ExitStack() as stack:
+                if isinstance(exc, RuntimeError):  # an internal error is logged at ERROR (the log may keep the text)
+                    stack.enter_context(self.assertLogs("socks5", level="ERROR"))
                 _, writer = self.serve(greeting(0) + ipv4_request(), connect=raising(exc))
                 self.assertNotIn(b"SECRET", writer.data)
                 self.assertNotIn(b"passwd", writer.data)
@@ -1479,14 +1619,18 @@ class HandlerTests(ProtocolTestCase):
 
 class ParseArgsTests(unittest.TestCase):
 
+    def setUp(self):
+        # _parse_args() reads the credentials and argparse the colour settings; a test that wants them says so.
+        isolate_environment(self)
+
     def parse(self, *argv, **env):
-        with environ(**env):
+        with isolated_environ(**env):
             return proxy._parse_args(list(argv))
 
     def parse_fails(self, *argv, **env):
         """Run _parse_args() expecting argparse to exit; returns (exit code, captured stderr)."""
         stderr = io.StringIO()
-        with environ(**env), contextlib.redirect_stderr(stderr):
+        with isolated_environ(**env), contextlib.redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as caught:
                 proxy._parse_args(list(argv))
         return caught.exception.code, stderr.getvalue()
@@ -1553,7 +1697,7 @@ class ParseArgsTests(unittest.TestCase):
         self.assertEqual(self.parse("--host=::1", "--port=9050").port, 9050)
         for flag in ("-h", "--help", "--version"):
             with self.subTest(flag=flag):
-                with environ(COLUMNS="200"), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                with isolated_environ(COLUMNS="200"), contextlib.redirect_stdout(io.StringIO()) as stdout:
                     with self.assertRaises(SystemExit) as caught:
                         proxy._parse_args([flag])
                 self.assertEqual(caught.exception.code, 0)
@@ -1592,7 +1736,7 @@ class ParseArgsTests(unittest.TestCase):
     def test_version_wins_over_an_empty_host(self):
         """--host '' --version exits 0 with the version line: argparse's --version comes before the check."""
         stdout = io.StringIO()
-        with environ(COLUMNS="200"), contextlib.redirect_stdout(stdout):
+        with isolated_environ(COLUMNS="12"), contextlib.redirect_stdout(stdout):
             with self.assertRaises(SystemExit) as caught:
                 proxy._parse_args(["--host", "", "--version"])
         self.assertEqual(caught.exception.code, 0)
@@ -1618,6 +1762,8 @@ class ParseArgsTests(unittest.TestCase):
         self.assertIn("usage: proxy.py", text)
         for expected in ("--host", "--port", "--verbose", "--auth", "127.0.0.1", "1080"):
             self.assertIn(expected, text)
+        # --version has its own action (M4.6); its help line must still read as argparse's did.
+        self.assertIn("--version show program's version number and exit", " ".join(text.split()))
 
     def test_auth_without_credentials_in_the_environment_is_a_usage_error(self):
         """--auth never falls back to an open proxy: missing/empty SOCKS5_USER or SOCKS5_PASS exits 2."""
@@ -1645,7 +1791,7 @@ class ParseArgsTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "raw non-UTF-8 environment bytes are a POSIX feature")
     def test_credentials_with_non_utf8_bytes_round_trip(self):
         """Arbitrary bytes in the environment become the same bytes (surrogateescape round trip)."""
-        with environ():
+        with isolated_environ():
             os.environb[b"SOCKS5_USER"] = b"us\xffer"
             os.environb[b"SOCKS5_PASS"] = b"pw\xfe"
             args = proxy._parse_args(["--auth"])
@@ -1673,6 +1819,13 @@ class ParseArgsTests(unittest.TestCase):
             ("both set", {"SOCKS5_USER": "alice", "SOCKS5_PASS": "s3cret"}),
             ("only user", {"SOCKS5_USER": "alice"}),
             ("only password", {"SOCKS5_PASS": "s3cret"}),
+            # Present but empty is still set: a launch script that exports an empty placeholder
+            # must not get an open proxy where it asked for credentials (M4.2).
+            ("both empty", {"SOCKS5_USER": "", "SOCKS5_PASS": ""}),
+            ("only user, empty", {"SOCKS5_USER": ""}),
+            ("only password, empty", {"SOCKS5_PASS": ""}),
+            ("empty user, password set", {"SOCKS5_USER": "", "SOCKS5_PASS": "s3cret"}),
+            ("user set, empty password", {"SOCKS5_USER": "alice", "SOCKS5_PASS": ""}),
         )
         for name, env in cases:
             with self.subTest(case=name):
@@ -1680,6 +1833,12 @@ class ParseArgsTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("--auth", stderr)
                 self.assertNotIn("s3cret", stderr)  # the message never echoes the secret
+                # Only-empty values: "add --auth" alone would fail next with "--auth requires ...".
+                if not any(env.values()):
+                    self.assertIn("present but empty", stderr)
+                    self.assertIn("give both a value", stderr)
+                else:
+                    self.assertNotIn("empty", stderr)
 
     def test_no_credentials_and_no_auth_means_an_open_default(self):
         """Without --auth and without credentials in the environment, authentication is simply off."""
@@ -1698,14 +1857,24 @@ class ParseArgsTests(unittest.TestCase):
                           (["--version", "--auth"], {})):
             with self.subTest(argv=argv, env=sorted(env)):
                 stdout, stderr = io.StringIO(), io.StringIO()
-                # argparse wraps the line at the width of the terminal (COLUMNS): pin it
-                with environ(COLUMNS="200", **env), contextlib.redirect_stdout(stdout), \
+                # A narrow terminal (COLUMNS=12) must not wrap the line (M4.6): argparse's own --version did.
+                with isolated_environ(COLUMNS="12", **env), contextlib.redirect_stdout(stdout), \
                         contextlib.redirect_stderr(stderr):
                     with self.assertRaises(SystemExit) as caught:
                         proxy._parse_args(argv)
                 self.assertEqual(caught.exception.code, 0)
                 self.assertEqual(stdout.getvalue(), "proxy.py %s\n" % proxy.__version__)
                 self.assertEqual(stderr.getvalue(), "")
+
+    def test_version_without_a_stdout_goes_where_argparse_puts_it(self):
+        """--version with no stdout at all (sys.stdout is None, as when file descriptor 1 is closed): the line goes
+        to stderr and the status is 0, which is what argparse's own --version did in 2.0.0."""
+        stderr = io.StringIO()
+        with isolated_environ(COLUMNS="12"), mock.patch.object(sys, "stdout", None), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                proxy._parse_args(["--version"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertEqual(stderr.getvalue(), "proxy.py %s\n" % proxy.__version__)
 
     def test_version_is_three_dotted_numbers(self):
         """__version__ is MAJOR.MINOR.PATCH, nothing else (packaging and the --version output rely on it)."""
@@ -1808,6 +1977,116 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(proxy._fmt_addr(("example.com", 443)), "example.com:443")
         self.assertEqual(proxy._fmt_addr(None), "?")
         self.assertEqual(proxy._fmt_addr(()), "?")
+
+
+class FakeBoundSocket(object):
+    """What ``Socks5Server.start`` and ``stop`` ask a listening socket for: its address, and to go away."""
+
+    def __init__(self, address):
+        self.address = address
+
+    def getsockname(self):
+        return self.address
+
+    def fileno(self):
+        return -1
+
+    def close(self):
+        pass
+
+
+class FakeListeningServer(object):
+    """Stands in for the object ``asyncio.start_server`` returns, reporting made-up bound addresses."""
+
+    def __init__(self, addresses):
+        self.sockets = [FakeBoundSocket(address) for address in addresses]
+
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        pass
+
+
+class OpenProxyWarningTests(AsyncTestCase):
+    """start() warns once per listening address that is not loopback when authentication is off.
+
+    The addresses are faked, so a wildcard (0.0.0.0, ::) or LAN address can be tested without ever opening
+    such a socket: an unauthenticated proxy must not be reachable from other hosts even for a moment (G7).
+    """
+
+    OWN_ACCEPT = False  # True: the path the proxy takes on Windows (_listen and its own accept loop)
+
+    def start_on(self, addresses, **options):
+        """Start a server that "listens" on ``addresses``; returns ``(server, WARNING messages, INFO messages)``."""
+        async def start_server(*args, **kwargs):
+            return FakeListeningServer(addresses)
+
+        async def listen(host, port):
+            return [FakeBoundSocket(address) for address in addresses]
+
+        async def accept_loop(listener):
+            await asyncio.sleep(3600)
+
+        server = proxy.Socks5Server("127.0.0.1", 0, **options)
+        server._own_accept = self.OWN_ACCEPT
+        with mock.patch.object(asyncio, "start_server", start_server), \
+                mock.patch.object(proxy, "_listen", listen), \
+                mock.patch.object(server, "_accept_loop", accept_loop):
+            with self.assertLogs("socks5", level="INFO") as captured:
+                self.run_async(server.start())
+        self.run_async(server.stop())
+        warnings = [r.getMessage() for r in captured.records if r.levelno == logging.WARNING]
+        infos = [r.getMessage() for r in captured.records if r.levelno == logging.INFO]
+        return server, warnings, infos
+
+    def test_each_non_loopback_address_without_authentication_gets_a_warning(self):
+        """0.0.0.0, ::, and a routable address warn, each naming its own address and port."""
+        cases = (
+            (("0.0.0.0", 1080), "0.0.0.0:1080"),
+            (("::", 1081, 0, 0), "[::]:1081"),
+            (("192.0.2.7", 1082), "192.0.2.7:1082"),
+            (("2001:db8::1", 1083, 0, 0), "[2001:db8::1]:1083"),
+        )
+        for address, shown in cases:
+            with self.subTest(address=address):
+                _, warnings, _ = self.start_on([address])
+                self.assertEqual(len(warnings), 1, warnings)
+                self.assertIn("%s is not a loopback address and authentication is off" % shown, warnings[0])
+
+    def test_loopback_addresses_do_not_warn(self):
+        """127.0.0.1, other 127/8 addresses and ::1 (also as 4-tuples) are quiet."""
+        for address in (("127.0.0.1", 1080), ("127.0.0.2", 1080), ("::1", 1080, 0, 0)):
+            with self.subTest(address=address):
+                _, warnings, infos = self.start_on([address])
+                self.assertEqual(warnings, [])
+                self.assertEqual(len(infos), 1)
+
+    def test_authentication_silences_the_warning_for_every_address(self):
+        """With credentials a wildcard address is fine and the log line says which method is used."""
+        _, warnings, infos = self.start_on([("0.0.0.0", 1080), ("::", 1080, 0, 0)],
+                                           credentials=(b"user", b"pass"))
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(infos), 2)
+        self.assertTrue(all("username/password authentication" in message for message in infos), infos)
+
+    def test_only_the_non_loopback_address_of_several_warns(self):
+        """One warning per offending socket: ::1 and 127.0.0.1 stay quiet next to 0.0.0.0."""
+        _, warnings, infos = self.start_on([("::1", 1080, 0, 0), ("0.0.0.0", 1081), ("127.0.0.1", 1082)])
+        self.assertEqual(len(infos), 3)
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("0.0.0.0:1081", warnings[0])
+
+    def test_server_port_is_the_first_bound_port(self):
+        """``server.port`` follows the first fake socket (a stand-in check that start() read the addresses)."""
+        server, _, _ = self.start_on([("127.0.0.1", 4321), ("::1", 4322, 0, 0)])
+        self.assertEqual(server.port, 4321)
+
+
+class OpenProxyWarningOwnAcceptTests(OpenProxyWarningTests):
+    """The same warnings when the proxy makes and accepts on its own listening sockets, the only way on Windows."""
+
+    OWN_ACCEPT = True
 
 
 if __name__ == "__main__":

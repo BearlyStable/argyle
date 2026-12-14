@@ -26,6 +26,7 @@ import functools
 import io
 import logging
 import os
+import re
 import shutil
 import signal
 import socket
@@ -45,9 +46,11 @@ try:
 except ImportError:  # pragma: no cover
     resource = None
 
-from tests.support import (ROOT, STOP_SIGNAL_PAIRS, WINDOWS, AsyncTestCase, FakeReader, FakeWriter,
-                           popen_kwargs, proxy, scaled, send_late_signal, send_stop,
-                           signal_name, stop_signals_of_this_process)
+from tests import loopback
+from tests.netutil import ipv6_loopback_available
+from tests.support import (ROOT, STOP_SIGNAL_PAIRS, WINDOWS, AsyncTestCase, FakeReader, FakeWriter, child_env,
+                           isolate_environment, isolated_environ, popen_kwargs, proxy, scaled,
+                           send_late_signal, send_stop, signal_name, stop_signals_of_this_process)
 
 PROXY_PY = os.path.join(ROOT, "proxy.py")
 
@@ -360,6 +363,79 @@ class ConnectUpstreamTests(AsyncTestCase):
             self.assertEqual(seen, [("2001:db8::1", 9)])
         self.run_async(scenario())
 
+    def scoped_resolution(self, scope, connect=None):
+        """Patch the loop so "scoped.test" resolves to ('::1', port, 0, scope) and every other lookup (asyncio's
+        own, of the zone) is real; record each sockaddr asyncio connects with. ``connect`` replaces the real
+        sock_connect (None: connect for real). Returns (patchers, connected)."""
+        real_getaddrinfo, real_sock_connect = self.loop.getaddrinfo, self.loop.sock_connect
+        connected = []
+
+        def getaddrinfo(host, port, **kwargs):
+            # A Future, not a coroutine: Python 3.6 calls .result() on what loop.getaddrinfo() returns.
+            if host == "scoped.test":
+                result = self.loop.create_future()
+                result.set_result([(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "",
+                                    ("::1", port, 0, scope))])
+                return result
+            return real_getaddrinfo(host, port, **kwargs)
+
+        async def sock_connect(sock, address):
+            connected.append(address)
+            if connect is not None:
+                return await connect(sock, address)
+            return await real_sock_connect(sock, address)
+
+        patchers = (mock.patch.object(self.loop, "getaddrinfo", getaddrinfo),
+                    mock.patch.object(self.loop, "sock_connect", sock_connect))
+        return patchers, connected
+
+    def assert_connected_with_scope(self, connected, port, scope):
+        # Python 3.6 also writes the zone into the host ('::1%7'), later versions only into the scope id.
+        self.assertEqual([(a[0].split("%")[0], a[1], a[3]) for a in connected], [("::1", port, scope)])
+
+    def test_the_scope_of_a_resolved_address_is_what_the_socket_connects_with(self):
+        """M4.5, on every platform: a name that resolves to a scoped IPv6 address is connected with that scope id,
+        through asyncio's real lookup of the numeric zone. The connect is refused at the socket, so what the
+        kernel does with the scope does not matter (before the fix the scope id here was 0)."""
+        if not ipv6_loopback_available():
+            self.skipTest("no IPv6 loopback")
+        try:
+            scope = socket.if_nameindex()[0][0]  # an interface that exists, so every resolver takes the zone
+        except (AttributeError, OSError, IndexError):
+            scope = 1
+
+        async def refuse(sock, address):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "refused by the test")
+
+        async def scenario():
+            patchers, connected = self.scoped_resolution(scope, connect=refuse)
+            with patchers[0], patchers[1]:
+                with self.assertRaises(ConnectionRefusedError):
+                    await proxy.connect_upstream("scoped.test", 9, timeout=5.0)
+            self.assert_connected_with_scope(connected, 9, scope)
+        self.run_async(scenario())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux connects to ::1 whatever its scope id")
+    def test_the_scope_of_a_resolved_address_reaches_the_connecting_socket(self):
+        """M4.5, with asyncio's real resolution and a real connect: a name that resolves to a scoped IPv6 address
+        is connected with that scope id. Loopback ignores the scope, so the sockaddr given to sock_connect() is
+        what shows it arrived (before the fix it was ('::1', port, 0, 0))."""
+        if not ipv6_loopback_available():
+            self.skipTest("no IPv6 loopback")
+
+        async def scenario():
+            server = await asyncio.start_server(lambda r, w: w.close(), "::1", 0)
+            port = server.sockets[0].getsockname()[1]
+            patchers, connected = self.scoped_resolution(7)
+            try:
+                with patchers[0], patchers[1]:
+                    reader, writer = await proxy.connect_upstream("scoped.test", port, timeout=5.0)
+                writer.close()
+            finally:
+                server.close()
+            self.assert_connected_with_scope(connected, port, 7)
+        self.run_async(scenario())
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "the accept-queue blackhole is Linux behaviour")
     def test_really_blackholed_first_address_falls_through(self):
         """No mocks on the connect path: a listener with a full accept queue drops SYNs."""
@@ -513,18 +589,11 @@ class VerboseLogTests(AsyncTestCase):
 
 # --------------------------------------------------------------------------- command line
 
-def clean_env(**extra):
-    env = dict(os.environ)
-    for name in ("SOCKS5_USER", "SOCKS5_PASS", "PYTHONWARNINGS", "PYTHONDEVMODE", "PYTHONASYNCIODEBUG"):
-        env.pop(name, None)
-    env.update(extra)
-    return env
-
-
 def run_proxy(args, env=None, timeout=scaled(20)):
     """Run proxy.py to completion; returns (returncode, stdout, stderr)."""
+    loopback.check_child_argv(args)
     process = subprocess.Popen([sys.executable, PROXY_PY] + args, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or clean_env(),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or child_env(),
                                **popen_kwargs())
     try:
         out, err = process.communicate(timeout=timeout)
@@ -539,10 +608,11 @@ class Running(object):
     """proxy.py as a subprocess, terminated on exit from the ``with`` block."""
 
     def __init__(self, args=(), env=None):
+        loopback.check_child_argv(args)
         self.port = free_port()
         self.process = subprocess.Popen(
             [sys.executable, PROXY_PY, "--port", str(self.port)] + list(args), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or clean_env(), **popen_kwargs())
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or child_env(), **popen_kwargs())
 
     def stop(self, sig=None):
         """Send the platform's graceful stop (SIGTERM; CTRL_BREAK_EVENT on Windows) or ``sig``."""
@@ -609,6 +679,10 @@ class InProcessMainCase(unittest.TestCase):
         self.addCleanup(self._restore_signal_handlers, {
             sig: signal.getsignal(sig) for sig in stop_signals_of_this_process()})
         self.addCleanup(logging.disable, logging.NOTSET)
+        # main() reads the credentials from os.environ and argparse the colour settings: what the caller has
+        # exported (even empty) would make every run here a usage error. Tests that want them set them
+        # themselves (isolated_environ(...)); the caller's environment is back when the test is over.
+        isolate_environment(self)
         catcher = warnings.catch_warnings()
         catcher.__enter__()
         self.addCleanup(catcher.__exit__, None, None, None)
@@ -638,12 +712,43 @@ class InProcessMainCase(unittest.TestCase):
 
     def run_main(self, *argv):
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            status = proxy.main(list(argv))
+        # main() --verbose calls logging.basicConfig(), which does nothing once the root logger has a handler,
+        # and a silent main() calls logging.disable(CRITICAL), which stays: a later verbose run in this process
+        # would capture nothing. Each run starts as a fresh process would (no root handlers, logging enabled)
+        # and the logging state is put back afterwards.
+        root = logging.getLogger()
+        saved_handlers, saved_level, saved_proxy_level = root.handlers[:], root.level, proxy.log.level
+        saved_disable = root.manager.disable
+        root.handlers[:] = []
+        logging.disable(logging.NOTSET)
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status = proxy.main(list(argv))
+        finally:
+            for handler in root.handlers:
+                handler.close()
+            root.handlers[:] = saved_handlers
+            root.setLevel(saved_level)
+            proxy.log.setLevel(saved_proxy_level)
+            logging.disable(saved_disable)
         return status, out.getvalue(), err.getvalue()
 
 
 class MainInProcessTests(InProcessMainCase):
+
+    def test_empty_credentials_without_auth_exit_2_before_any_server_is_made(self):
+        """An empty SOCKS5_USER or SOCKS5_PASS without --auth is refused before a server (and so any
+        listening socket) exists: present counts as set, so an empty placeholder never starts it open."""
+        for env in ({"SOCKS5_USER": "", "SOCKS5_PASS": ""}, {"SOCKS5_USER": ""}, {"SOCKS5_PASS": ""}):
+            with self.subTest(env=env):
+                del self.loops[:]  # a loop a failing subtest made must not fail the next one
+                with isolated_environ(**env), mock.patch.object(
+                        proxy, "Socks5Server", side_effect=AssertionError("a server was made")) as server_class:
+                    with self.assertRaises(SystemExit) as caught:
+                        self.run_main("--port", "0", "--verbose")
+                self.assertEqual(caught.exception.code, 2)
+                server_class.assert_not_called()
+                self.assertEqual(self.loops, [], "main() got as far as making its event loop")
 
     def test_an_unexpected_startup_error_exits_1_silently(self):
         """Any exception while starting, not just OSError/ValueError, is a silent exit status 1."""
@@ -672,6 +777,85 @@ class MainInProcessTests(InProcessMainCase):
         else:
             self.assertIsNot(signal.getsignal(signal.SIGINT), signal.default_int_handler)
             self.assertNotEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+
+class LostListenerMainTests(InProcessMainCase):
+    """M4.3 through main(): an accept loop that ends outside stop() ends the proxy with status 1.
+
+    The proxy's own accept loop (the Windows default) is forced on, and the loop main() makes gets a
+    sock_accept() that raises RuntimeError: before M4.3 that ended the only accept task and main() kept
+    waiting for a signal. A watchdog sends the stop after WATCHDOG seconds, so code that does not notice the
+    loss fails the test (status 0) instead of hanging it.
+    """
+
+    WATCHDOG = 10.0
+
+    def setUp(self):
+        InProcessMainCase.setUp(self)
+        patcher = mock.patch.object(proxy, "_OWN_ACCEPT", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.fail_accept = False
+
+    def prepare_loop(self, loop):
+        if self.fail_accept:
+            async def sock_accept(listener):
+                raise RuntimeError("injected accept failure")
+            loop.sock_accept = sock_accept
+
+    def stop_after(self, delay):
+        """Deliver a stop (SIGINT) to this process after ``delay`` seconds, as Ctrl-C would."""
+        if WINDOWS:
+            # os.kill(os.getpid(), SIGINT) is TerminateProcess on Windows: it would end the test runner.
+            interrupt = _thread.interrupt_main  # a simulated SIGINT: runs the Python-level handler
+        else:
+            interrupt = functools.partial(os.kill, os.getpid(), signal.SIGINT)
+        timer = threading.Timer(delay, interrupt)
+        timer.start()
+        self.addCleanup(timer.cancel)  # registered after setUp's cleanups, so it runs before they do
+
+    def test_a_lost_accept_loop_exits_1_silently(self):
+        """Without --verbose: status 1 and no output, at once (not after the watchdog's stop)."""
+        self.fail_accept = True
+        self.stop_after(self.WATCHDOG)
+        started = time.monotonic()
+        self.assertEqual(self.run_main("--port", "0"), (1, "", ""))
+        self.assertLess(time.monotonic() - started, self.WATCHDOG / 2)
+
+    def test_a_lost_accept_loop_is_reported_with_verbose_and_never_shows_the_credentials(self):
+        """With --verbose: status 1, nothing on stdout, and on stderr the listener, the exception with its
+        traceback and the exit line; with --auth neither credential appears. Two verbose runs in one test also
+        show that the harness captures the second one."""
+        user, password = "lost-listener-user", "lost-listener-s3cret"
+        self.fail_accept = True
+        runs = (("plain", ("--port", "0", "--verbose"), {}),
+                ("auth", ("--port", "0", "--verbose", "--auth"), {"SOCKS5_USER": user, "SOCKS5_PASS": password}))
+        for name, argv, env in runs:
+            with self.subTest(run=name):
+                self.stop_after(self.WATCHDOG)  # one per run: code that misses the loss waits for it each time
+                with isolated_environ(**env):
+                    status, out, err = self.run_main(*argv)
+                self.assertEqual((status, out), (1, ""), err)
+                self.assertIn("stopped accepting on 127.0.0.1:", err)  # first: the checks below need output
+                self.assertIn("RuntimeError: injected accept failure", err)
+                self.assertIn("Traceback", err)
+                self.assertIn("no longer accepting connections", err)
+                self.assertNotIn(user, err)
+                self.assertNotIn(password, err)
+
+    def test_a_normal_stop_on_the_own_accept_path_is_still_0_and_quiet(self):
+        """Control: with a working accept loop a stop is status 0 and nothing is reported as lost."""
+        for argv in (("--port", "0"), ("--port", "0", "--verbose")):
+            with self.subTest(argv=argv):
+                self.stop_after(0.5)
+                status, out, err = self.run_main(*argv)
+                self.assertEqual((status, out), (0, ""), err)
+                if "--verbose" in argv:
+                    self.assertIn("listening on 127.0.0.1:", err)
+                    self.assertNotIn("stopped accepting", err)
+                    self.assertNotIn("ERROR", err)
+                else:
+                    self.assertEqual(err, "")
 
 
 class SignalFallbackTests(InProcessMainCase):
@@ -816,8 +1000,8 @@ class CredentialTests(unittest.TestCase):
 
     def test_credentials_in_the_environment_without_auth_are_refused(self):
         """A forgotten --auth must not silently leave an open proxy behind."""
-        for env in (clean_env(SOCKS5_USER="alice", SOCKS5_PASS="pw"), clean_env(SOCKS5_PASS="pw"),
-                    clean_env(SOCKS5_USER="alice")):
+        for env in (child_env(SOCKS5_USER="alice", SOCKS5_PASS="pw"), child_env(SOCKS5_PASS="pw"),
+                    child_env(SOCKS5_USER="alice")):
             with self.subTest(env=sorted(k for k in env if k.startswith("SOCKS5_"))):
                 status, out, err = run_proxy(["--port", "0"], env=env)
                 self.assertEqual((status, out), (2, b""))
@@ -827,7 +1011,7 @@ class CredentialTests(unittest.TestCase):
     def test_non_ascii_credentials_work_end_to_end(self):
         """The environment bytes are compared with the bytes the client sends, whatever the locale."""
         user, password = u"usér".encode("utf-8"), u"pässwörd".encode("utf-8")
-        env = clean_env(SOCKS5_USER=os.fsdecode(user), SOCKS5_PASS=os.fsdecode(password))
+        env = child_env(SOCKS5_USER=os.fsdecode(user), SOCKS5_PASS=os.fsdecode(password))
         with Running(["--auth"], env=env) as running:
             for name, good in (("correct", True), ("wrong", False)):
                 with self.subTest(credentials=name):
@@ -926,7 +1110,7 @@ class ShutdownProcessTests(unittest.TestCase):
                     return _real(host, *args, **kwargs)
                 socket.getaddrinfo = getaddrinfo
                 """))
-        env = clean_env(PYTHONPATH=os.pathsep.join(filter(None, [directory, os.environ.get("PYTHONPATH")])))
+        env = child_env(PYTHONPATH=os.pathsep.join(filter(None, [directory, os.environ.get("PYTHONPATH")])))
         with Running(env=env) as running:
             sock = socket.create_connection(("127.0.0.1", running.port), timeout=5)
             self.addCleanup(sock.close)
@@ -1023,6 +1207,120 @@ class DescriptorExhaustionTests(unittest.TestCase):
                 self.assertLess(time.time(), deadline, "the proxy never served again after the clients left")
             running.stop()
             out, err = running.process.communicate(timeout=10)
+            self.assertEqual((running.process.returncode, out, err), (0, b"", b""))
+
+
+_LOG_RECORD = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \w+ ", re.MULTILINE)  # the --verbose format
+
+
+@unittest.skipUnless(resource is not None and hasattr(resource, "prlimit"),
+                     "needs resource.prlimit() to lower the proxy's descriptor limit (Linux)")
+class AcceptExhaustionTests(unittest.TestCase):
+    """M1.17: running out of descriptors makes the proxy retry slowly and quietly, and recover quickly.
+
+    The proxy accepts by itself (``_accept_loop``) on every platform. With asyncio's own server, one
+    wake-up made up to 101 failed attempts, each scheduled its own retry, and with ``--verbose`` every
+    attempt wrote a traceback (thousands per second after a while, measured on Python 3.14); abandoned
+    connections in the accept queue were then accepted before a new client (14 to 55 s with one free
+    descriptor). The proxy's loop makes one attempt per ``ACCEPT_RETRY_DELAY`` and retries as soon as a
+    client connection has closed.
+    """
+
+    LIMIT = 40  # descriptors the proxy may have open (about 7 are its own)
+    WINDOW = 5.0  # seconds observed while the proxy is out of descriptors
+
+    @staticmethod
+    def wait_for_text(errfile, text, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            errfile.seek(0)
+            if text in errfile.read():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def start_verbose_proxy(self, errfile):
+        """proxy.py --verbose with stderr in a file (a pipe nobody reads would block the proxy)."""
+        port = free_port()
+        args = ["--port", str(port), "--verbose"]
+        loopback.check_child_argv(args)
+        process = subprocess.Popen([sys.executable, PROXY_PY] + args, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=errfile, env=child_env(), **popen_kwargs())
+        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait()))
+        if not self.wait_for_text(errfile, b"listening on", scaled(10)):
+            self.fail("proxy.py did not start listening")
+        return process, port
+
+    def test_sustained_exhaustion_costs_one_attempt_per_retry_delay_and_no_tracebacks(self):
+        """M1.17: 90 idle clients against a limit of 40 descriptors, --verbose, for 5 s: no traceback at
+        all, and no more log records than one failed accept per ACCEPT_RETRY_DELAY (plus slack). The exit
+        status after the stop is still 0."""
+        clients = []
+        self.addCleanup(lambda: [client.close() for client in clients])
+        with tempfile.TemporaryFile() as errfile:
+            process, port = self.start_verbose_proxy(errfile)
+            resource.prlimit(process.pid, resource.RLIMIT_NOFILE, (self.LIMIT, self.LIMIT))
+            for _ in range(90):
+                clients.append(socket.create_connection(("127.0.0.1", port), timeout=5))
+            # Precondition, or the test proves nothing: the proxy really is out of descriptors.
+            # (The idle clients are only reaped after HANDSHAKE_TIMEOUT, 15 s, so this stays true.)
+            self.assertFalse(DescriptorExhaustionTests.greeting_answered(port, 1.0),
+                             "the proxy still answers: the descriptor limit did not take effect")
+            errfile.seek(0, os.SEEK_END)
+            start, began = errfile.tell(), time.monotonic()
+            time.sleep(self.WINDOW)
+            elapsed = time.monotonic() - began
+            errfile.seek(start)
+            window = errfile.read().decode("utf-8", "replace")
+            records = len(_LOG_RECORD.findall(window))
+            self.assertFalse("Traceback" in window, "%d tracebacks (%d log records) in %.1f s while out of "
+                             "descriptors; the first lines:\n%s" % (window.count("Traceback"), records, elapsed,
+                                                                    window[:1500]))
+            self.assertLessEqual(records, elapsed / proxy.ACCEPT_RETRY_DELAY + 3,
+                                 "%d log records in %.1f s while out of descriptors:\n%s"
+                                 % (records, elapsed, window[:2000]))
+            self.assertGreaterEqual(window.count("accept failed"), 1,
+                                    "no failed accept was logged: the proxy was not out of descriptors")
+            self.assertIsNone(process.poll(), "the proxy exited while out of descriptors")
+            send_stop(process)
+            self.assertEqual(process.wait(timeout=scaled(10)), 0)
+            errfile.seek(0)
+            self.assertFalse(b"Traceback" in errfile.read(), "a traceback after the stop")
+
+    def test_a_freed_descriptor_serves_a_new_client_before_the_abandoned_ones(self):
+        """M1.17: the proxy is full (every descriptor held by a client it greeted), 30 more clients wait in
+        the accept queue and give up (closed, but still queued), then one held connection closes. A new
+        client gets its greeting answered within 5 s: the loop retries when that connection has closed
+        and gets through the abandoned ones in no time. (Retrying only after ACCEPT_RETRY_DELAY took 55 s
+        here: one free descriptor, a pause after every abandoned client.)"""
+        holders, queued = [], []
+        self.addCleanup(lambda: [sock.close() for sock in holders + queued])
+        with Running() as running:
+            resource.prlimit(running.process.pid, resource.RLIMIT_NOFILE, (self.LIMIT, self.LIMIT))
+            for _ in range(self.LIMIT + 20):  # more than fit: the first one that is not answered is the last
+                sock = socket.create_connection(("127.0.0.1", running.port), timeout=5)
+                holders.append(sock)
+                sock.settimeout(2.0)
+                sock.sendall(b"\x05\x01\x00")
+                try:
+                    if sock.recv(2) == b"\x05\x00":
+                        continue
+                except socket.timeout:
+                    pass
+                queued.append(holders.pop())  # not served: waiting in the accept queue, like the next ones
+                break
+            self.assertGreater(len(holders), 10, "the proxy never ran out of descriptors early enough")
+            self.assertEqual(len(queued), 1, "the descriptor limit did not take effect")
+            for _ in range(30):
+                queued.append(socket.create_connection(("127.0.0.1", running.port), timeout=5))
+            for sock in queued:  # abandoned: closed, but the proxy has not accepted them yet
+                sock.close()
+            holders.pop().close()  # one descriptor is free again
+            began = time.monotonic()
+            self.assertTrue(DescriptorExhaustionTests.greeting_answered(running.port, 5.0),
+                            "no answer %.1f s after a descriptor was freed" % (time.monotonic() - began))
+            running.stop()
+            out, err = running.process.communicate(timeout=scaled(10))
             self.assertEqual((running.process.returncode, out, err), (0, b"", b""))
 
 

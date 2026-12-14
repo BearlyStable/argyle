@@ -19,7 +19,18 @@
       "Bash(git push *)",
       "Bash(git reset --hard *)",
       "Bash(git clean *)",
-      "Bash(rm -rf *)"
+      "Bash(git checkout -- *)",
+      "Bash(git checkout .)",
+      "Bash(git restore *)",
+      "Bash(git log *--output*)",
+      "Bash(git diff *--output*)",
+      "Bash(git show *--output*)",
+      "Bash(rm -rf *)",
+      "Bash(rm -fr *)",
+      "Bash(rm -Rf *)",
+      "Bash(rm -fR *)",
+      "Bash(rm -r *)",
+      "Bash(rm -R *)"
     ],
     "deny": [
       "Bash(git push --force *)",
