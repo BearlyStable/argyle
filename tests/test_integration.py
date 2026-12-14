@@ -8,16 +8,16 @@ import asyncio
 import errno
 import gc
 import hashlib
+import logging
 import os
 import socket
-import sys
 import unittest
 from unittest import mock
 
 from tests.netutil import (
     IntegrationTestCase, abort_with_reset, answer_after_eof, async_test, banner, build_request,
     close_immediately, connect_request, echo, free_port, greet, hang, hold_after_eof,
-    ipv6_loopback_available, never_reads, pending_tasks, pusher, raising, read_all, read_reply,
+    ipv6_loopback_available, is_accept_task, never_reads, pending_tasks, pusher, raising, read_all, read_reply,
     reset_on_first_data, send_then_half_close, silent, wait_until)
 from tests.support import proxy
 
@@ -288,6 +288,158 @@ class ErrorReplyTests(IntegrationTestCase):
         self.assertEqual([host for host, _ in self.resolver_errors], [name])
         self.assertIsInstance(self.resolver_errors[0][1], UnicodeError)  # raised before resolving
 
+    # -- network failures are routine (INFO), anything else is a bug (ERROR); the reply is the same ------
+
+    SECRET = "internal-detail-7f3a"  # in every injected exception's text: it must reach the log, never the client
+
+    async def failed_connect(self, server, host, port):
+        """One CONNECT that fails; returns (reply, bytes after the reply, the client's port) once the proxy is done."""
+        reader, writer, reply = await self.socks_connect(server, host, port)
+        client_port = writer.get_extra_info("sockname")[1]
+        rest = await read_all(reader)
+        await wait_until(lambda: server.active_connections == 0, what="the failed connection to end")
+        writer.close()
+        return reply, rest, client_port
+
+    def assert_internal_error_record(self, captured, client_port, target, rep=1):
+        """Exactly one ERROR record with the peer, the target, the REP and a traceback; the text is not for the client."""
+        self.assertEqual(len(captured.records), 1, captured.output)
+        record = captured.records[0]
+        message = record.getMessage()
+        self.assertEqual(record.levelno, logging.ERROR)
+        self.assertIn("127.0.0.1:%d" % client_port, message)  # the peer
+        self.assertIn(target, message)
+        self.assertIn("REP 0x%02x" % rep, message)
+        self.assertIn("RuntimeError", message)
+        self.assertTrue(record.exc_info and record.exc_info[0] is RuntimeError, record.exc_info)
+
+    @async_test
+    async def test_an_internal_error_in_connect_gets_reply_01_and_an_error_record(self):
+        """A bug on the connect path (RuntimeError) is REP 01 on the wire, as before, but one ERROR record in the log.
+
+        Today it is an INFO line that looks like any refused connection. The client must learn nothing
+        beyond the REP: the exception text (here a marker) appears in the log and nowhere on the wire.
+        """
+        server = await self.start_proxy()
+        port = self.fault_connects(raising(lambda: RuntimeError(self.SECRET)))
+        with self.assertLogs("socks5", level="ERROR") as captured:
+            reply, rest, client_port = await self.failed_connect(server, "127.0.0.1", port)
+        self.assertEqual(reply.raw, error_reply(1))
+        self.assertEqual(rest, b"")
+        self.assertNotIn(self.SECRET.encode(), reply.raw + rest)
+        self.assert_internal_error_record(captured, client_port, "127.0.0.1:%d" % port)
+
+    @async_test
+    async def test_a_resolver_runtime_error_gets_reply_01_and_an_error_record(self):
+        """A RuntimeError out of getaddrinfo (not a gaierror, not an OSError) is an internal error too: REP 01, ERROR."""
+        self.override_resolution({"broken.test": RuntimeError(self.SECRET)})
+        server = await self.start_proxy()
+        with self.assertLogs("socks5", level="ERROR") as captured:
+            reply, rest, client_port = await self.failed_connect(server, "broken.test", 80)
+        self.assertEqual(reply.raw, error_reply(1))
+        self.assertEqual(rest, b"")
+        self.assertNotIn(self.SECRET.encode(), reply.raw + rest)
+        self.assert_internal_error_record(captured, client_port, "broken.test:80")
+
+    @async_test
+    async def test_a_refused_connection_is_logged_at_info_without_a_traceback(self):
+        """A refused connection (a real one) is routine: one INFO line with the REP, no traceback, nothing at WARNING+."""
+        server = await self.start_proxy()
+        refused = free_port()
+        with self.assertLogs("socks5", level="DEBUG") as captured:
+            reply, rest, client_port = await self.failed_connect(server, "127.0.0.1", refused)
+        self.assertEqual(reply.raw, error_reply(5))
+        failed = [r for r in captured.records if "connect failed" in r.getMessage()]
+        self.assertEqual([r.levelno for r in failed], [logging.INFO], captured.output)
+        self.assertIn("REP 0x05", failed[0].getMessage())
+        self.assertIn("127.0.0.1:%d" % refused, failed[0].getMessage())
+        self.assertFalse(failed[0].exc_info)
+        self.assertEqual([r.getMessage() for r in captured.records if r.levelno >= logging.WARNING], [])
+
+    @async_test
+    async def test_an_unresolvable_name_is_logged_at_info_without_a_traceback(self):
+        """A name that does not resolve (gaierror) or cannot be IDNA-encoded (UnicodeError): REP 04, one INFO line, no traceback."""
+        long_label = "a" * 64 + ".example"  # fails IDNA encoding inside the real getaddrinfo, before any DNS traffic
+        self.override_resolution({"gone.test": socket.gaierror(socket.EAI_NONAME, "Name or service not known")})
+        server = await self.start_proxy()
+        for name in ("gone.test", long_label):
+            with self.subTest(name=name[:12]):
+                with self.assertLogs("socks5", level="DEBUG") as captured:
+                    reply, rest, client_port = await self.failed_connect(server, name, 80)
+                self.assertEqual(reply.raw, error_reply(4))
+                failed = [r for r in captured.records if "connect failed" in r.getMessage()]
+                self.assertEqual([r.levelno for r in failed], [logging.INFO], captured.output)
+                self.assertIn("REP 0x04", failed[0].getMessage())
+                self.assertFalse(failed[0].exc_info)
+                self.assertEqual([r.getMessage() for r in captured.records if r.levelno >= logging.WARNING], [])
+
+    @async_test
+    async def test_the_proxy_keeps_serving_after_an_internal_error(self):
+        """An internal error ends that one client: the next one is tunnelled, nothing is left running, one ERROR in all."""
+        target = await self.start_target(echo)
+        server = await self.start_proxy()
+        port = self.fault_connects(raising(lambda: RuntimeError(self.SECRET)))
+        with self.assertLogs("socks5", level="ERROR") as captured:
+            for _ in range(2):  # twice: the first error must not leave anything behind that breaks the second
+                reply, rest, client_port = await self.failed_connect(server, "127.0.0.1", port)
+                self.assertEqual(reply.raw, error_reply(1))
+            await self.check_echo(server, target)
+        self.assertEqual(len(captured.records), 2, captured.output)
+        self.assertEqual([r.levelno for r in captured.records], [logging.ERROR] * 2, captured.output)
+        # the same error from the same place: the traceback is logged once, see test_a_flood_of_identical_...
+        self.assertEqual([bool(r.exc_info) for r in captured.records], [True, False], captured.output)
+        await wait_until(lambda: server.active_connections == 0, what="every connection to end")
+        self.assertEqual(len(target.connections), 1)
+
+    FLOOD = 20
+
+    async def flood(self, server, host, port, count):
+        """``count`` clients in a row, each asking for ``host``:``port``; every one gets REP 01. Returns the
+        records the proxy logged (all levels, as text a log handler would write) and the records themselves."""
+        formatter = logging.Formatter("%(levelname)s %(message)s")
+        with self.assertLogs("socks5", level="ERROR") as captured:
+            for _ in range(count):
+                reply, rest, client_port = await self.failed_connect(server, host, port)
+                self.assertEqual(reply.raw, error_reply(1))
+                self.assertEqual(rest, b"")
+        return captured.records, "\n".join(formatter.format(record) for record in captured.records)
+
+    def assert_one_traceback(self, records, text):
+        """Every request has its ERROR record with the same message (up to the client's port), the text has one traceback."""
+        self.assertEqual(len(records), self.FLOOD, text)
+        self.assertEqual("".join("E" if r.levelno == logging.ERROR else "?" for r in records), "E" * self.FLOOD)
+        self.assertEqual(len(set(r.getMessage().split(" -> ", 1)[1] for r in records)), 1, text)
+        self.assertEqual("".join("T" if r.exc_info else "-" for r in records), "T" + "-" * (self.FLOOD - 1))
+        self.assertEqual(text.count("Traceback"), 1, text)
+        self.assertEqual(sum(1 for r in records if "RuntimeError" in r.getMessage()), self.FLOOD, text)
+
+    @async_test
+    async def test_a_flood_of_identical_internal_errors_logs_one_traceback(self):
+        """Twenty clients in a row hit the same bug at the same place: twenty ERROR records, twenty REP 01,
+        and exactly one traceback in everything written (a log handler's formatted output)."""
+        server = await self.start_proxy()
+        port = self.fault_connects(raising(lambda: RuntimeError(self.SECRET)))
+        records, text = await self.flood(server, "127.0.0.1", port, self.FLOOD)
+        self.assert_one_traceback(records, text)
+
+    @async_test
+    async def test_a_flood_of_resolver_thread_failures_logs_one_traceback(self):
+        """The reported case: the resolver cannot start a thread (RuntimeError("can't start new thread") out of
+        loop.run_in_executor, a fresh exception for every request). A name needs a lookup, so every client hits it:
+        twenty REP 01, twenty ERROR records, one traceback. (A literal address needs no lookup and is not affected.)"""
+        server = await self.start_proxy()
+        real_run_in_executor = self.loop.run_in_executor
+
+        def run_in_executor(executor, func, *args):
+            if args[:1] == ("broken.test",):
+                raise RuntimeError("can't start new thread")
+            return real_run_in_executor(executor, func, *args)
+
+        with mock.patch.object(self.loop, "run_in_executor", run_in_executor):
+            records, text = await self.flood(server, "broken.test", 80, self.FLOOD)
+        self.assert_one_traceback(records, text)
+        self.assertIn("can't start new thread", text)
+
     @async_test
     async def test_unsupported_commands_get_rep_07_for_every_address_type(self):
         """BIND, UDP ASSOCIATE and unknown commands get REP 07, then the connection closes."""
@@ -548,7 +700,11 @@ class TimeoutTests(IntegrationTestCase):
                              what="the idle timeout to end the connection")
             # The relay is over, so everything it started must be finished, including the pump
             # that was blocked writing to the target. Its socket is still open, waiting out CLOSE_GRACE.
-            self.assertEqual(pending_tasks() - tasks_before - set([flooder, conn.task]), set())
+            # (Except the accept loops' own wait for the next client: one pending sock_accept per listener.)
+            leftover = pending_tasks() - tasks_before - set([flooder, conn.task])
+            accepting = set(task for task in leftover if is_accept_task(task))
+            self.assertLessEqual(len(accepting), len(server._sockets))
+            self.assertEqual(leftover - accepting, set())
             await asyncio.wait_for(flooder, 5)  # the proxy dropped the client, so the flood ended
             writer.close()
             # Of the four sockets this connection needed, only the target's own may remain (it
@@ -967,73 +1123,7 @@ class LoggingTests(IntegrationTestCase):
         self.assertTrue(any("127.0.0.1:%d" % target.port in m and "connected" in m for m in messages),
                         messages)
         self.assertTrue(any("127.0.0.1:%d" % refused in m and "0x05" in m for m in messages), messages)
-        self.assertEqual([m for r, m in zip(captured.records, messages) if r.levelno >= 30], [])
-
-
-# ---------------------------------------------------------------------------------------------
-# The other accept path. Windows runs the proxy's own accept loop by default, everything else
-# asyncio's server (see proxy._OWN_ACCEPT). These subclasses re-run a representative set of the
-# classes above through the path the platform does NOT use by default, so Linux CI exercises the
-# Windows code and a Windows run still covers asyncio's server. They add about 10 s.
-# ---------------------------------------------------------------------------------------------
-
-OTHER_ACCEPT_PATH = sys.platform != "win32"  # value of server._own_accept for the subclasses below
-
-
-class OtherAcceptPathChecks(object):
-    """Mixed into the subclasses: proves the forced path is really the one that is running."""
-
-    OWN_ACCEPT = OTHER_ACCEPT_PATH
-
-    @async_test
-    async def test_the_forced_accept_path_is_the_one_in_use(self):
-        """Guards the seam: if ``_own_accept`` stopped being honoured these subclasses would only
-        repeat the base classes' tests and prove nothing."""
-        server = await self.start_proxy()
-        self.assertIs(server._own_accept, OTHER_ACCEPT_PATH)
-        if OTHER_ACCEPT_PATH:
-            self.assertIsNone(server._server)
-            self.assertEqual(len(server._sockets), 1)
-            self.assertEqual(len(server._accept_tasks), 1)
-        else:
-            self.assertEqual(server._sockets, [])
-            self.assertIsNotNone(server._server)
-
-
-class OtherAcceptConnectTests(OtherAcceptPathChecks, ConnectTests):
-    pass
-
-
-class OtherAcceptForwardingTests(OtherAcceptPathChecks, ForwardingTests):
-    pass
-
-
-class OtherAcceptErrorReplyTests(OtherAcceptPathChecks, ErrorReplyTests):
-    pass
-
-
-class OtherAcceptMalformedInputTests(OtherAcceptPathChecks, MalformedInputTests):
-    pass
-
-
-class OtherAcceptTimeoutTests(OtherAcceptPathChecks, TimeoutTests):
-    pass
-
-
-class OtherAcceptDisconnectTests(OtherAcceptPathChecks, DisconnectTests):
-    pass
-
-
-class OtherAcceptShutdownTests(OtherAcceptPathChecks, ShutdownTests):
-    pass
-
-
-class OtherAcceptAuthTests(OtherAcceptPathChecks, AuthTests):
-    pass
-
-
-class OtherAcceptConcurrencyTests(OtherAcceptPathChecks, ConcurrencyTests):
-    pass
+        self.assertEqual([m for r, m in zip(captured.records, messages) if r.levelno >= logging.WARNING], [])
 
 
 if __name__ == "__main__":

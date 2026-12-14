@@ -5,7 +5,40 @@ All notable changes to `proxy.py`. Versions follow [semantic versioning](https:/
 
 ## Unreleased
 
+### Added
+
+- **`--print-address` writes the listening addresses to stdout.** Once every listening socket accepts connections, the
+  proxy writes one line such as `127.0.0.1:41234 [::1]:41235`: each address as `host:port`, IPv6 in brackets (a
+  link-local address with a numeric zone, `[fe80::1%2]:41234`), IPv4 first, separated by single spaces. A launcher can
+  read the ports that `--port 0` picked without parsing `--verbose` logs. Nothing else goes to stdout; a usage error, a
+  failed or partial bind, a stop during startup or a listener lost before startup completes prints no line; a line
+  that cannot be written is a startup failure (exit 1). With a wildcard `--host` the line shows the wildcard
+  (`0.0.0.0:PORT`, `[::]:PORT`). There is no new library API.
+
+### Changed
+
+- **The proxy accepts connections through its own accept loop on every platform** (Linux and macOS included; asyncio's
+  server is no longer used). Under descriptor exhaustion (`EMFILE`) asyncio's server kept retrying faster and faster,
+  and with `--verbose` it wrote a traceback for every failed accept. Now the retries are at most one per second, plus
+  one each time a client connection ends, so a new client is served as soon as a descriptor is freed, and `--verbose`
+  writes one short line per failed accept instead of a traceback. Known cost: a burst of many simultaneous connects
+  can overflow the 100-connection listen backlog more often than before.
+- **Failures are logged at a level that says what they are** (`--verbose` only, nothing changes without it). A network
+  failure (refused or unreachable target, a name that does not resolve, an empty answer from the resolver, a timeout,
+  a reset) is `INFO` without a traceback; a client that goes away before its stream is set up is `DEBUG`; any other
+  exception is `ERROR`. Its traceback is written the first time that exception type is raised at a given place, once
+  per server run; each repeat is one `ERROR` line without a traceback, so a resource shortage cannot flood the log.
+  Tracebacks are escaped and indented like log messages. The `ERROR` line of a failed stream setup names the exception
+  type. Clients get the same numeric reply as before.
+
 ### Fixed
+
+- **A stop during startup ends the proxy at once.** A stop signal (Ctrl-C, `SIGTERM`, Ctrl-Break) that arrived while
+  the proxy was still starting, for example during a stalled bind-address lookup, waited for the startup to finish.
+  Now it exits with status 0 and no output, with nothing left bound (with `--verbose`: "stopped before listening").
+  A startup error that comes with the stop still exits with status 1. Within a few milliseconds of each other, a
+  startup error and a stop can end either way (status 1 or 0). If startup ignores repeated cancellation, the proxy
+  logs one WARNING (`startup did not end after repeated cancellation: exiting without it`) and exits with status 0.
 
 - **An empty `SOCKS5_USER` or `SOCKS5_PASS` without `--auth` is a usage error** (exit status 2), as the README
   already promised for credentials set without `--auth`. Until now a variable that was present but empty counted
@@ -18,11 +51,24 @@ All notable changes to `proxy.py`. Versions follow [semantic versioning](https:/
 - **`--version` prints one line at any terminal width.** argparse wrapped it like help text, so with an exported
   `COLUMNS` of 15 or less (or in a narrow terminal, when stdout is the terminal) it printed `proxy.py` and the
   version on two lines, and a script comparing the exact line failed.
-- **A proxy that can no longer accept connections exits with status 1 instead of running on.** On Windows (the
-  proxy's own accept loop), an accept that failed with an error other than a socket error ended accepting on that
-  listening socket without a word, and with one listener the process kept running and served nothing. Now every
-  listening socket is closed, open connections are cancelled, the error is logged with its traceback (with
-  `--verbose`), and the proxy exits with status 1. Socket errors are retried as before.
+- **An accept loop that ends unexpectedly ends the proxy with status 1 instead of leaving it running.** Now on every
+  platform (the proxy's own accept loop), an accept that failed with an error other than a socket error ended accepting on
+  that listening socket without a word, and with one listener the process kept running and served nothing. Now
+  every listening socket is closed, open connections are cancelled, the error is logged with its traceback (with
+  `--verbose`), and the proxy exits with status 1. Socket errors are retried as before, also one that never stops.
+- **Startup under a thread limit** (part of the accept-loop change above, not a released bug). The proxy's own
+  accept loop resolved every `--host` through the resolver's thread, so a proxy under a thread limit (`RLIMIT_NPROC`,
+  container PID limits) could not start even with an IP address. A plain IPv4 or IPv6 literal is now resolved without
+  the thread; a name or a zoned literal (`fe80::1%eth0`) still uses it.
+
+### Tests and tooling
+
+- A loopback guard (`tests/loopback.py`): a test that listens on an address other than loopback, or starts a child
+  process that does, fails. Every test runs with the credential, Python and colour variables removed from its
+  environment, and restores the caller's environment afterwards (`tests/support.py`).
+- The Claude Code git guard reads command lines the way a POSIX shell splits them (multi-line commands, quoted data,
+  here-documents), has its own tests in `make check`, and those tests run in their own CI job.
+- Static guards: `subprocess` keywords and stream-writer methods newer than Python 3.6 are caught.
 
 ## 2.0.0 (2026-12-13)
 

@@ -26,6 +26,7 @@ It replaces the earlier thread-per-connection `s5.py`, which is still in the git
 python3 proxy.py                                  # listen on 127.0.0.1:1080, no output
 python3 proxy.py --host 127.0.0.1 --port 9050
 python3 proxy.py --verbose                        # log to stderr
+python3 proxy.py --port 0 --print-address         # prints e.g. 127.0.0.1:41234 once it listens
 
 # Run straight from stdin (nothing is written to the target system);
 # everything after "-" is passed to the program as its arguments:
@@ -37,26 +38,71 @@ python3 proxy.py --version                        # prints "proxy.py 2.0.0"
 | Option      | Default     | Meaning                                                              |
 |-------------|-------------|----------------------------------------------------------------------|
 | `--host`    | `127.0.0.1` | Address to listen on. The default is loopback only. `0.0.0.0` is every IPv4 interface, `::` every IPv6 interface (IPv6 only, that is how asyncio binds it). An empty `--host` is a usage error (exit 2): with `--host "$BIND_ADDR"` and the variable unset, the proxy would otherwise listen open on every interface. One process listens on one family's wildcard; for both, run two on the same port. |
-| `--port`    | `1080`      | TCP port to listen on (`0` = pick a free port; visible with `--verbose`). |
+| `--port`    | `1080`      | TCP port to listen on (`0` = pick a free port; `--print-address` shows it). |
 | `--verbose` | off         | Log connections, failures and diagnostics to stderr.                 |
 | `--auth`    | off         | Require RFC 1929 username/password authentication (see below).       |
+| `--print-address` | off | Once listening, print every listening address on one line to stdout, e.g. `127.0.0.1:41234` (see below). |
 | `--version` |             | Print `proxy.py 2.0.0` and exit.                                     |
 
 With a name that has several addresses (such as `localhost`) and `--port 0`, each listening socket gets its own free
-port; `--verbose` shows them.
+port; `--print-address` shows them.
 
 Options must be spelled out in full: `--verb` or `--po 9050` is a usage error, not an abbreviation, so a later option
 can never change what an existing command line means.
 
 Stop it with Ctrl-C or `SIGTERM` (Ctrl-C or Ctrl-Break on Windows); it stops listening, cancels every connection and
-exits with status 0.
+exits with status 0. A stop also works while the proxy is still starting, for example while a bind-address name is
+being looked up: it exits with status 0 and nothing is left bound (with `--verbose`, one line: `stopped before
+listening`). A startup error that comes with the stop still exits with status 1. A startup error and a stop that arrive within a few milliseconds of each other can end either way (status 1 or 0); the clear cases are as described here. If startup ignores repeated cancellation, the proxy logs one WARNING (with `--verbose`: `startup did not end after repeated cancellation: exiting without it`) and exits anyway with status 0.
 
 **Silent by default.** Without `--verbose` a running proxy prints nothing, not even errors.
-Failures show up only in the exit status: `1` = could not start (port in use, unusable `--host`, ...), or stopped
+Failures show up only in the exit status: `1` = could not start (port in use, unusable `--host`, a `--print-address` line that cannot be written, ...), or stopped
 accepting connections while running (an accept that failed with an error that is not a socket error: a bug, see
 below), `2` = invalid command line (argparse's usage message on stderr). The only other output is what you ask for:
-`--help` and `--version` print to stdout and exit with status 0 without starting the proxy.
-Run again with `--verbose` to see the reason for a failure (a failure while running may not happen again).
+`--help` and `--version` print to stdout and exit with status 0 without starting the proxy, and `--print-address`
+prints its one line to stdout (see "Reading the address from a script").
+Run again with `--verbose` to see the reason for a failure (a failure while running may not happen again). With
+`--verbose` a line that cannot be written is logged as an ERROR, `cannot print the listening addresses: ...`.
+
+### Reading the address from a script
+
+`--print-address` writes one line once every listening socket accepts connections, for example `127.0.0.1:41234 [::1]:41235`
+for `--host localhost --port 0`: each address as `host:port`, IPv4 first, separated by single spaces. An IPv6 address is in
+brackets, and a link-local address carries its interface as a numeric zone (`[fe80::1%2]:41234`; in a URL write `%25`).
+Nothing else is ever written to stdout. There is no line for a usage error, a failed or partial bind, a stop during
+startup, or a listener that is lost before startup completes. A line can be followed at once by end of file,
+if a stop arrives just then. With a wildcard `--host` the line shows the wildcard: `--host 0.0.0.0` prints
+`0.0.0.0:PORT` and `--host ::` prints `[::]:PORT`. Where a client cannot use the wildcard, connect to a concrete
+address of the machine instead (for example `127.0.0.1`).
+
+Do not read the address with `$(...)`: command substitution waits for end of file, which comes only when the proxy exits,
+so it never returns. Read one line instead. In a POSIX shell a FIFO does it. The test suite runs this snippet
+(`README_SH_SNIPPET` in `tests/test_print_address.py`), so change the two together:
+
+```sh
+dir=$(mktemp -d) && mkfifo "$dir/address" || exit 1
+python3 proxy.py --port 0 --print-address >"$dir/address" &
+proxy_pid=$!
+trap 'kill "$proxy_pid" 2>/dev/null' EXIT
+read -r addresses <"$dir/address" || :
+rm -rf "$dir"
+[ -n "$addresses" ] || { echo "proxy.py did not start" >&2; exit 1; }
+address=${addresses%% *}
+curl --proxy "socks5h://$address" https://example.com/
+```
+
+The `trap` stops the proxy even when the client fails, which replaces a final `kill`. `|| :` keeps `read` from ending the script under `set -e`, so the script reports "did not start" itself. The script's exit status is the client's. dash runs no EXIT trap when an untrapped SIGTERM ends the script, so that signal does not stop the proxy.
+
+A launcher needs its own read timeout: `read`, `readline()` and `ReadLine()` return only at a line or at end of file, so a
+proxy that never prints one hangs them (the snippet has none either). In Python, keep the `Popen` object, otherwise the proxy stays behind:
+`proc = subprocess.Popen(["python3", "proxy.py", "--port", "0", "--print-address"], stdout=subprocess.PIPE)`,
+then `line = proc.stdout.readline()` returns the line as bytes, and `proc.terminate()` stops the proxy when you are done. In .NET, set `RedirectStandardOutput` and call `Process.StandardOutput.ReadLine()`.
+
+End of file without a line means the proxy exited without listening; its exit status says why (`1` could not start,
+`2` invalid command line). With `--verbose 2>&1` the first line is a log line, so read on until a line has the address form. Trust the exit status: a line can in rare cases still reach stdout after a failed write (it stays buffered and is flushed at exit), so a status of 1 means the proxy is not running, whatever was read.
+In PowerShell, `py proxy.py --print-address | Select-Object -First 1` returns the line, but the pipeline then stops the
+proxy too (checked with pwsh on Linux); read the line from the process's standard output instead. On Windows the line
+ends in `\r\n`; in a POSIX shell there, strip the carriage return with `tr -d '\r'`.
 
 ### Windows
 
@@ -67,33 +113,33 @@ $env:SOCKS5_USER = "alice"; $env:SOCKS5_PASS = "s3cret"; py proxy.py --auth
 ```
 
 * **Stopping:** Ctrl-C or Ctrl-Break in the console stop it with status 0 and no output, also when pressed again
-  during shutdown. Windows has no `SIGTERM` that another process can send: `taskkill /F`, Task Manager and
-  `Popen.terminate()` end the process at once (Windows then resets its connections), and `taskkill` without `/F` is
-  refused for a console program.
+  during shutdown and while it is still starting. Windows has no `SIGTERM` that another process can send: `taskkill
+  /F`, Task Manager and `Popen.terminate()` end the process at once (Windows then resets its connections), and
+  `taskkill` without `/F` is refused for a console program.
 * **Reply codes:** besides the codes in the table below, the Win32 errors of an overlapped connect are mapped:
   `ERROR_NETWORK_UNREACHABLE` (1231) gives `REP 03`, `ERROR_HOST_UNREACHABLE` (1232) `REP 04`, `ERROR_SEM_TIMEOUT`
   (121) `REP 06`; a refusal (`ERROR_CONNECTION_REFUSED`, 1225) is `REP 05` as everywhere. A refused connect to a
   closed port can take Windows 1 to 2 s even on loopback (it retries the SYN), not a few milliseconds.
 * **Credentials** are compared as UTF-8. Clients that send another code page for non-ASCII characters will not
   match; ASCII credentials work with every client.
-* **The proxy accepts connections itself.** asyncio's own server on Windows closes its listening socket for good
-  when a single accept fails, for example when a client resets the connection at the wrong moment, as port scanners
-  do (CPython issue gh-93821, still open), and the proxy would silently stop serving. So on Windows the proxy binds
+* **The proxy accepts connections itself, on every platform.** asyncio's own server on Windows closes its listening
+  socket for good when a single accept fails, for example when a client resets the connection at the wrong moment, as
+  port scanners do (CPython issue gh-93821, still open), and the proxy would silently stop serving. So the proxy binds
   its listening sockets the way asyncio does and runs its own accept loop: a failed accept is skipped, the listening
   socket stays open, and the next client is served. An accept that failed because the client went away (reset,
   aborted) is followed by the next one at once: pausing would let a client that resets in a loop slow everybody else
   down (a fixed 10 ms pause let only 3 of 24 probes through a reset flood in a test). When the system is out of
-  descriptors or buffers the loop waits 1 s, as asyncio does, and after 200 unexpected errors in a row it waits 10 ms
-  before each further attempt, so a broken listener can never spin the CPU (a socket error that never stops is
-  retried that way for ever). An accept that fails with anything else, which is a bug and not a network condition
-  (it includes a one-off `MemoryError`), is not retried: the proxy closes every listening socket, cancels the open
-  connections, logs the error with its traceback (with `--verbose`) and exits with status 1, instead of running on
-  without serving. In a test under Wine, every probe got through during a 25 s reset flood. With
-  `--verbose`, each failed accept logs a debug line and asyncio adds its own "Task exception was never retrieved"
-  traceback, so a reset flood floods the log; without `--verbose` nothing is printed. One leftover stays with
-  asyncio: it makes the socket for the next client before each accept and closes it only if the accept is cancelled,
-  not if it fails, so after each failed accept that socket stays open until Python's garbage collector frees it
-  (the proxy never receives it). The CI run on 2026-12-13 found 29 such sockets after a test with 30 resetting clients.
+  descriptors or buffers the loop waits until a client connection ends, at most 1 s (`ACCEPT_RETRY_DELAY`), and after
+  200 unexpected errors in a row it waits 10 ms before each further attempt, so a broken listener can never spin the
+  CPU (a socket error that never stops is retried that way for ever). An accept that fails with anything else, which
+  is a bug and not a network condition (it includes a one-off `MemoryError`), is not retried: the proxy closes every
+  listening socket, cancels the open connections, logs the error with its traceback (with `--verbose`) and exits with
+  status 1, instead of running on without serving. In a test under Wine, every probe got through during a 25 s reset
+  flood. With `--verbose`, each failed accept logs a debug line, so a reset flood fills the log; without `--verbose`
+  nothing is printed. On Windows one leftover stays with asyncio: it makes the socket for the next client before each
+  accept and closes it only if the accept is cancelled, not if it fails, so after each failed accept that socket stays
+  open until Python's garbage collector frees it (the proxy never receives it). The CI run on 2026-12-13 found 29 such
+  sockets after a test with 30 resetting clients.
 
 ### Optional authentication (RFC 1929)
 
@@ -230,16 +276,16 @@ backslash is doubled, so a name cannot imitate an escape, and the error text of 
   is dropped 5 seconds after the close (`CLOSE_GRACE`) so such a peer cannot hold a file descriptor forever.
 * A relayed connection holds two file descriptors. With the common default limit of 1024 per process that is
   roughly 500 concurrent tunnels; raise it with `ulimit -n` if you need more. There is no cap of its own.
-  If the process does run out of descriptors, `accept()` fails with `EMFILE`: asyncio stops watching the listener and
-  tries again a second later, waiting connections queue in the kernel, and the proxy serves again by itself as soon as
-  descriptors are free (a regression test pins this), though connections abandoned in the queue are accepted first
-  (with one free descriptor and about 55 of them ahead, a new client waited 28 s). asyncio's accept loop does not stop at the first `EMFILE`,
-  though: one wake-up makes up to 101 attempts (Python 3.13 and 3.14) and every failure schedules its own retry, so the attempts per second
-  grow the longer the exhaustion lasts (in silent mode the proxy still used only about 1 to 3% of one CPU over two minutes). With `--verbose`, asyncio logs a
-  traceback for every failed accept (with a limit of 64 descriptors and 150 waiting clients: about 7,000 to 8,000
-  tracebacks, over 40,000 lines, in 20 s on Python 3.8 and 3.13; the rate keeps growing in a longer run), so do not
-  run `--verbose` on an exhausted proxy whose stderr you cannot afford to flood, and never with stderr going to a pipe
-  that nobody reads: once the pipe is full, logging blocks the whole proxy. Without `--verbose` nothing is printed.
+  If the process does run out of descriptors, `accept()` fails with `EMFILE`. The proxy's accept loop then waits until
+  a client connection ends (which frees a descriptor), at most 1 s (`ACCEPT_RETRY_DELAY`), and tries again, so it
+  serves again by itself as soon as descriptors are free (a regression test pins this). Waiting connections queue in
+  the kernel, and connections abandoned in the queue are accepted first, so a new client can wait behind them. The
+  retries are bounded: at most one per second plus one per client that ends. With `--verbose`, each failed accept
+  logs one debug line and no traceback (a regression test bounds the lines to about one per second), so the log grows
+  by about one line a second for as long as the exhaustion lasts. Never run `--verbose` with stderr going to a pipe
+  that nobody reads: once the pipe is full, logging blocks the whole proxy. A stdout pipe that nobody reads can likewise
+  hold the proxy before it serves anyone: once that pipe is full, the `--print-address` line blocks, and the proxy then
+  ignores stop signals until the pipe is drained. Without `--verbose` nothing is printed.
 * The timeouts are module constants and constructor arguments of `Socks5Server`
   (`handshake_timeout`, `connect_timeout`, `idle_timeout`). They are deliberately not command-line options.
 * Memory per connection is bounded: data is copied in 64 KiB chunks and every write is followed by
@@ -258,8 +304,19 @@ backslash is doubled, so a name cannot imitate an escape, and the error text of 
 ```
 
 Rejected handshakes, dropped clients, the reason a relay ended (`closed`, `error`, `idle timeout`)
-and unexpected exceptions with tracebacks are logged too. This is the only place where the
-underlying exception text appears: clients only ever see the numeric `REP` code.
+and failed connects are logged too. The level says what kind of failure it was:
+
+* a network failure (a refused or unreachable target, a name that does not resolve, an empty answer from the
+  resolver (`REP 04`), a timeout, a reset) is an `INFO` line, without a traceback;
+* a client that goes away before the proxy has set up its stream is a `DEBUG` line;
+* any other exception is an unexpected error: an `ERROR` line. Its traceback is written the first time that
+  exception type is raised at a given place (its innermost code location) per server run. Each repeat is one
+  `ERROR` line without a traceback, so a resource shortage that surfaces as an internal error (for example, no
+  thread can be started) cannot flood the log. A traceback is escaped like a log message and indented by four
+  spaces, so no exception text can forge a log line. The `ERROR` line of a failed stream setup names the exception
+  type. The client still gets the same numeric `REP` as for every other failure.
+
+This is the only place where the underlying exception text appears: clients only ever see the numeric `REP` code.
 
 ## Tests
 
@@ -267,16 +324,20 @@ The suite uses only `unittest` (no pytest, no third-party packages). Run everyth
 
 | Module                     | Tests | What it covers |
 |----------------------------|------:|----------------|
-| `tests/test_protocol.py`   |   136 | **Unit tests** with fake readers/writers: reply encoding; greeting and method selection; RFC 1929; requests for IPv4, IPv6 and domain names; malformed, truncated (every prefix of a valid request) and partial input; unsupported commands and address types; the exception-to-`REP` mapping; candidate ranking and time budget of `connect_upstream`; `close_writer`; argument parsing (full option names only, an empty `--host` refused), `--version`, the log escaping of every non-ASCII character, and the Windows-only parts that can be checked anywhere (Win32 connect error codes, UTF-8 credentials). |
-| `tests/test_integration.py`|    96 | **Integration tests** on ephemeral loopback ports with real asyncio sockets: successful connect (IPv4, IPv6, `localhost` fallback), refused and unreachable targets, unsupported command / address type, bidirectional forwarding and a 4 MiB echo, half-close both ways, fragmented and pipelined handshakes, handshake and idle timeouts, client and target disconnects (graceful and reset), shutdown, authentication, 60 concurrent clients, logging. Nine of its classes run a second time through the accept path the platform does not use by default (on Linux: the Windows accept loop), so its 45 test methods make 96 tests. |
-| `tests/test_cli.py`        |    34 | The real program as a **subprocess**: silent by default (exact empty stdout and stderr, also with `-X dev -W default`), `--verbose`, defaults and bind address, `python - < proxy.py`, startup failure exit status, usage errors (including an abbreviated option and an empty `--host`, with nothing listening), `--auth` end to end, signals, `--version`. Runs on Windows too, stopping the proxy with Ctrl-Break; the few tests that need POSIX signals or `/proc` skip there. |
-| `tests/test_hardening.py`  |    39 | Regression tests for problems found in review: shutdown when tasks swallow cancellations, the connect budget shared between addresses, IP literals with a saturated resolver pool, a real blackholed first address, backpressure (a sender is stalled when the target does not read), byte counters in the log, hostile Unicode in host names escaped in the log, silent startup errors, non-ASCII credentials, and the exit path (repeated and late signals, a resolver thread that never returns), and descriptor exhaustion (a proxy limited to 40 descriptors runs out of them, and must serve again by itself once the clients leave; Linux only), and the Windows signal fallback (`signal.signal()` handlers when the loop has none; run on Linux too). |
-| `tests/test_compat.py`     |    10 | Static guards for the Python 3.6 requirement (grammar check, banned newer asyncio names, no cancellation-swallowing `except` in coroutines), standard library only in `proxy.py` and in the tests, no `AsyncMock`/`IsolatedAsyncioTestCase`, a pure-ASCII `proxy.py`, and a check that the guards themselves can fail. |
+| `tests/test_protocol.py`   |   158 | **Unit tests** with fake readers/writers: reply encoding; greeting and method selection; RFC 1929; requests for IPv4, IPv6 and domain names; malformed, truncated (every prefix of a valid request) and partial input; unsupported commands and address types; the exception-to-`REP` mapping and the log level of each failure; candidate ranking and time budget of `connect_upstream`; `close_writer`; argument parsing (full option names only, an empty `--host` refused, empty credential variables refused), `--version`, the log escaping of every non-ASCII character, and the Windows-only parts that can be checked anywhere (Win32 connect error codes, UTF-8 credentials). |
+| `tests/test_integration.py`|    55 | **Integration tests** on ephemeral loopback ports with real asyncio sockets: successful connect (IPv4, IPv6, `localhost` fallback), refused and unreachable targets, unsupported command / address type, the reply and log record of an internal error, bidirectional forwarding and a 4 MiB echo, half-close both ways, fragmented and pipelined handshakes, handshake and idle timeouts, client and target disconnects (graceful and reset), shutdown, authentication, 60 concurrent clients, logging. |
+| `tests/test_cli.py`        |    36 | The real program as a **subprocess**: silent by default (exact empty stdout and stderr, also with `-X dev -W default`), `--verbose`, defaults and bind address, `python - < proxy.py`, startup failure exit status, usage errors (including an abbreviated option and an empty `--host`, with nothing listening), `--auth` end to end, signals, `--version`. Runs on Windows too, stopping the proxy with Ctrl-Break; the few tests that need POSIX signals or `/proc` skip there. |
+| `tests/test_hardening.py`  |    49 | Regression tests for problems found in review: shutdown when tasks swallow cancellations, the connect budget shared between addresses, IP literals with a saturated resolver pool, a real blackholed first address, backpressure (a sender is stalled when the target does not read), byte counters in the log, hostile Unicode in host names escaped in the log, silent startup errors, non-ASCII credentials, and the exit path (repeated and late signals, a resolver thread that never returns), a lost listener (status 1), and descriptor exhaustion (a proxy limited to 40 descriptors runs out of them, must serve again by itself once the clients leave, and writes only a bounded number of log lines while it is out; Linux only), and the Windows signal fallback (`signal.signal()` handlers when the loop has none; run on Linux too). |
+| `tests/test_compat.py`     |    14 | Static guards for the Python 3.6 requirement (grammar check, banned newer asyncio names, newer stream-writer methods and `subprocess` keywords, no cancellation-swallowing `except` in coroutines), standard library only in `proxy.py` and in the tests, no `AsyncMock`/`IsolatedAsyncioTestCase`, a pure-ASCII `proxy.py`, and a check that the guards themselves can fail. |
 | `tests/test_fuzz.py`       |    10 | **Seeded, deterministic fuzzing** of `negotiate()`, `read_request()` (including the RFC 1929 sub-negotiation) and `encode_reply()`: arbitrary and mutated bytes only ever produce `ProtocolError` or `IncompleteReadError`, replies are well-formed, valid messages round-trip, and trailing bytes stay unread. |
-| `tests/test_accept.py`     |    18 | The proxy's **own accept loop** (the default on Windows, forced on every platform here): failed accepts never close the listener, a client that went away never pauses it, out-of-resources errors wait 1 s, unexpected errors are paced so nothing spins, `stop()` frees every port, one socket per address family, bind conflicts, accepted sockets nobody owns are closed, the client's address survives a transport that cannot tell it. On Windows only: the real gh-93821 reset race. |
+| `tests/test_accept.py`     |    46 | The proxy's **own accept loop**, the only accept path on every platform: failed accepts never close the listener, a client that went away never pauses it, out-of-resources errors wait at most 1 s and retry as soon as a client ends, unexpected errors are paced so nothing spins, a lost accept loop ends the proxy with status 1, `stop()` frees every port, one socket per address family, bind conflicts, accepted sockets nobody owns are closed, the client's address survives a transport that cannot tell it. On Windows only: the real gh-93821 reset race. |
 | `tests/test_leakgate.py`   |     5 | `tests/leakgate.py`, the script `make strict` and CI run the suite through: it fails a run that printed "Exception ignored" and keeps the command's own exit status |
+| `tests/test_environment.py`|     6 | The suite's environment handling: the variables that change how the proxy starts or prints (credentials, Python options, colour and width) are removed from the child processes and restored afterwards; the test classes pass with each of them exported (one child interpreter per variable). |
+| `tests/test_loopback.py`   |    26 | The **loopback guard**: no test listens on an address other than loopback (`bind`, `listen`, asyncio servers and the proxy's own listeners are refused), no child process is started with a command line that listens elsewhere, and a test that swallows a refusal fails. |
+| `tests/test_startup.py`    |    22 | Startup and stopping during startup, with a stalled bind-address lookup and cancelling `start()` at each step (no socket is left open); some of them run the real program as a subprocess. |
+| `tests/test_print_address.py` |    38 | The `--print-address` report (F1): option parsing (a flag, no value, full name only); the line's format (`host:port`, IPv6 brackets and numeric zones, IPv4 first, single spaces, CRLF on Windows); the line only once every printed address accepts connections; no line on a usage error, a failed or partial bind, or a stop during startup; a line that cannot be written (no stdout, a closed or broken stream) exits 1; two real loopback listeners; the README's `sh` launcher run verbatim. |
 
-All 348 tests use nothing but loopback: no Internet access. Failure modes that cannot be
+All 465 tests use nothing but loopback: no Internet access. Failure modes that cannot be
 produced reliably on loopback (`ENETUNREACH`, `EHOSTUNREACH`, timeouts) are injected at the boundary of the
 real code path (`socket.getaddrinfo` / `asyncio.open_connection`). A few tests skip themselves where the platform
 cannot support them (no IPv6 loopback, Linux-only behaviour such as a full accept queue as a blackhole, and on
@@ -323,12 +384,12 @@ Recorded runs, newest first:
 | 1. Protocol         | `negotiate`, `read_request`, `encode_reply`, `rep_for_exception`    | Parses and encodes bytes on a stream. Never opens a socket, so it is unit-tested with fake readers/writers. |
 | 2. Connecting       | `connect_upstream`                                                  | Name resolution and the outgoing TCP connection. |
 | 3. Forwarding       | `relay`, `close_writer`                                             | Two pump tasks, the idle clock and half-close handling. |
-| 4. Server and CLI   | `Socks5Server`, `main`                                              | `asyncio.start_server()`, one task per client, shutdown, argparse. |
+| 4. Server and CLI   | `Socks5Server`, `main`                                              | Listening sockets and the proxy's own accept loop, one task per client, shutdown, argparse. |
 
 ### Connection lifecycle
 
 ```
-accept ──► Socks5Server._on_connect ──► one Task per client: _serve(reader, writer)
+accept ──► Socks5Server._accept_loop ──► one Task per client: _serve_accepted ──► _serve(reader, writer)
              │
              ├─ handshake  (HANDSHAKE_TIMEOUT)  negotiate → [RFC 1929] → read_request
              │     └─ ProtocolError → send its reply if it has one → close
@@ -339,7 +400,7 @@ accept ──► Socks5Server._on_connect ──► one Task per client: _serve(
              └─ finally    close both writers (always)
 ```
 
-`Socks5Server.stop()` (Ctrl-C / `SIGTERM`) closes the listener, cancels every client task and waits for
+`Socks5Server.stop()` (Ctrl-C / `SIGTERM`) ends the accept loops, closes the listeners, cancels every client task and waits for
 them (re-cancelling for up to 5 s, see below); the program then exits, so nothing is left running.
 
 ### Why asyncio and not one thread per connection
@@ -366,9 +427,10 @@ A proxy spends nearly all of its time waiting on sockets, and most of its connec
   `wait_for()` around each read, which needs a wrapper task per read and has had cancellation races in older Pythons.
 * **Half-close instead of "first EOF ends everything"**, so request/response-after-shutdown protocols work.
   Abandoned half-open connections are reaped by the idle timeout.
-* **Client tasks are tracked by a plain callback.** `start_server()` is given an ordinary function that
-  creates the task itself (`ensure_future`) and keeps it in a set. That gives `stop()` something to cancel
-  without `asyncio.current_task()` (Python 3.7+) and works identically on 3.6 to current versions.
+* **Client tasks are tracked by a plain callback.** Each accepted connection becomes a task that stays in a set until it
+  ends; a done callback removes it, and closes the socket if the task was cancelled before it ever ran. That gives
+  `stop()` something to cancel without `asyncio.current_task()` (Python 3.7+) and works identically on 3.6 to current
+  versions.
 * **Shutdown cancels until everything has ended, then leaves through `os._exit()`.** On Python 3.8 to 3.11,
   `asyncio.wait_for()` can swallow a cancellation that arrives just as the awaited coroutine finishes (a CPython
   bug fixed in 3.12), and the client task would then carry on relaying. `stop()` therefore re-cancels the
@@ -380,24 +442,34 @@ A proxy spends nearly all of its time waiting on sockets, and most of its connec
   closing the wakeup descriptor), and a second Ctrl-C or `SIGTERM` in that moment would kill the process with a
   signal status or print a traceback. With the handlers left in place a late signal is a harmless no-op, so once
   the proxy is listening, any number of signals ends in status 0 and no output (status 1 only if an accept loop was
-  lost at the same moment: a failure that has happened is reported). (A signal that arrives while the
+  lost at the same moment: a failure that has happened is reported). A signal while it is still starting (a stalled
+  bind-address lookup, say) ends it the same way, status 0, once the startup has been cancelled and its sockets closed. (A signal that arrives while the
   interpreter is still starting, before the handlers exist, gets the default action: status -15 or -2, or a
   `KeyboardInterrupt` traceback.)
-* **Authentication is opt-in and only via RFC 1929.** `--auth` and `--version` are the only flags beyond the three
+* **Authentication is opt-in and only via RFC 1929.** `--auth`, `--version` and `--print-address` are the only flags beyond the three
   required options.
   The design leaves room for it in one place: `negotiate()` picks the method, `_authenticate()` runs the
   sub-negotiation, and everything after it is unaware of authentication.
+* **`--print-address` writes to stdout, as one line.** Nothing is written to disk: a file the proxy wrote would stay
+  behind, because it leaves through `os._exit()` and runs no cleanup. `--print-address > file` gives a file when one is
+  wanted. One line is enough for a launcher, since one `readline()` gets everything; a line per address would not tell
+  the reader when the list is complete.
 * **Timeouts are constants, not flags**, to keep the command line to what is needed; they are constructor arguments
   of `Socks5Server`, which is also how the tests shorten them.
-* **Windows: `signal.signal()` handlers and an own accept loop.** The Proactor loop has no `add_signal_handler()`,
-  so on Windows SIGINT and SIGBREAK get plain `signal.signal()` handlers that set the same stop event through
-  `call_soon_threadsafe()`; the loop wakes up for them by itself (3.8+), and a second Ctrl-C during shutdown sets the
-  event again instead of raising `KeyboardInterrupt` into the cleanup. For gh-93821 (see "Windows") the proxy binds
-  its listening sockets like `create_server()` does and accepts with `loop.sock_accept()`, which leaves the listener
-  alone when an accept fails. A first version instead re-bound a listener after asyncio had closed it; the security
-  review showed that a client resetting connections in a loop then kept the listener closed almost all the time, and
-  that another local process could take the port in the gap. Linux keeps `start_server()`, so its `EMFILE` handling
-  (which a regression test pins) is untouched.
+* **Windows: `signal.signal()` handlers.** The Proactor loop has no `add_signal_handler()`, so on Windows SIGINT and
+  SIGBREAK get plain `signal.signal()` handlers that set the same stop event through `call_soon_threadsafe()`; the loop
+  wakes up for them by itself (3.8+), and a second Ctrl-C during shutdown sets the event again instead of raising
+  `KeyboardInterrupt` into the cleanup.
+* **One accept loop on every platform.** The listening sockets are made the way `create_server()` makes them, and each
+  is accepted on with `loop.sock_accept()`, which leaves the listener alone when an accept fails (for gh-93821, see
+  "Windows"). asyncio's own server is no longer used anywhere, because under descriptor exhaustion its accept loop
+  keeps retrying faster and faster and, with `--verbose`, writes a traceback for every failed accept. The own loop
+  retries at most once a second, and as soon as a client connection ends (`_freed`, `ACCEPT_RETRY_DELAY`), so a new
+  client is served right after a descriptor is freed. A first version instead re-bound a listener after asyncio had
+  closed it; the security review showed that a client resetting connections in a loop then kept the listener closed
+  almost all the time, and that another local process could take the port in the gap. Known cost: a burst of many
+  simultaneous connects can overflow the 100-connection listen backlog more often than with asyncio's server
+  (ROADMAP.md, Decisions, 2026-12-14).
 * **Silence is enforced, not assumed.** Without `--verbose`, `logging` is disabled entirely and Python warnings
   are ignored, so neither the `asyncio` logger nor `DeprecationWarning`/`RuntimeWarning` can write to stderr.
 

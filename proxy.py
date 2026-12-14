@@ -2,7 +2,7 @@
 # Copyright (c) 2026 lazyfp. MIT License: see LICENSE or https://opensource.org/license/mit
 """Small SOCKS5 (RFC 1928) CONNECT proxy: asyncio, standard library only.
 
-    python3 proxy.py [--host 127.0.0.1] [--port 1080] [--verbose] [--auth] [--version]
+    python3 proxy.py [--host 127.0.0.1] [--port 1080] [--verbose] [--auth] [--print-address] [--version]
     python3 - [options] < proxy.py        # run from stdin; nothing is written to disk
 
 Scope: SOCKS5 negotiation, optional RFC 1929 username/password authentication,
@@ -33,8 +33,10 @@ Windows is supported on Python 3.10+ only (the default ProactorEventLoop; on 3.8
 transports ignore abort() after close(), which close_writer() relies on). Ctrl-C and Ctrl-Break stop
 the proxy there through signal.signal() handlers, because the loop has no add_signal_handler(); other
 processes cannot send SIGTERM on Windows (taskkill /F and Popen.terminate() end the process at once).
-There the proxy also accepts connections itself instead of through asyncio's server: asyncio closes its
-listening socket for good when one accept fails (CPython gh-93821), e.g. after a client reset.
+The proxy accepts connections itself on every platform instead of through asyncio's server: that closes
+its listening socket for good when one accept fails (CPython gh-93821, e.g. after a client reset; the Windows
+Proactor loop) and, on the selector loops (Linux, macOS), retries in a tight loop out of descriptors, which
+grows to a full CPU core and floods the log with tracebacks.
 """
 
 import argparse
@@ -85,12 +87,10 @@ IDLE_TIMEOUT = 300.0  # seconds without data in either direction of a relayed co
 CLOSE_GRACE = 5.0  # seconds a closing socket may keep flushing data to a peer that stopped reading
 BUFFER_SIZE = 64 * 1024  # per-read chunk and StreamReader limit; bounds memory per connection
 
-# On Windows asyncio's server closes its listening socket for good when one accept fails (CPython
-# gh-93821, open), so the proxy accepts by itself there and an accept error never closes the socket.
-_OWN_ACCEPT = sys.platform == "win32"
-ACCEPT_RETRY_DELAY = 1.0  # seconds to wait after EMFILE and friends, like asyncio's own server
+ACCEPT_RETRY_DELAY = 1.0  # seconds to wait after EMFILE and friends at most: a closing client ends the wait early
 ACCEPT_ERROR_DELAY = 0.01  # seconds after an unexpected accept error, so a failing listener cannot spin the CPU
 ACCEPT_ERROR_BURST = 200  # consecutive unexpected errors that only yield before that delay, see _accept_loop
+ACCEPT_BATCH = 100  # accepts in a row before the loop yields: the listen backlog, as asyncio's server took at most backlog + 1
 
 EXIT_STARTUP_FAILED = 1  # could not start, and also: an accept loop ended while the proxy was running
 
@@ -270,6 +270,12 @@ def rep_for_exception(exc):
     return REP_GENERAL_FAILURE
 
 
+# What a failed connect can legitimately raise; anything else is a bug and is logged at ERROR.
+# OSError: refused, unreachable, resolver (gaierror) and socket errors. asyncio.TimeoutError is
+# not an OSError before Python 3.11. UnicodeError: a name that cannot be IDNA-encoded.
+_NETWORK_FAILURES = (OSError, asyncio.TimeoutError, UnicodeError)
+
+
 # ---------------------------------------------------------------------------
 # 2. Connecting to the target.
 # ---------------------------------------------------------------------------
@@ -302,7 +308,8 @@ async def connect_upstream(host, port, timeout=CONNECT_TIMEOUT):
     equal share of what is left, so that one blackholed address, typically IPv6, cannot use
     up the whole budget before a working one is tried, and time an early address did not
     need (it failed fast) goes to the later ones.
-    Raises OSError, asyncio.TimeoutError or ValueError; use rep_for_exception().
+    Raises OSError (socket.gaierror when the resolver returns no address), asyncio.TimeoutError or
+    ValueError; use rep_for_exception().
 
     The addresses are tried here rather than by loop.create_connection(host, ...):
     with several failing addresses that raises a bare ``OSError('Multiple
@@ -317,6 +324,8 @@ async def connect_upstream(host, port, timeout=CONNECT_TIMEOUT):
     else:
         infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout)
         addresses = [(_scoped_host(info[4]), info[4][1]) for info in infos]
+        if not addresses:  # min() below would raise a ValueError, which is no network failure
+            raise socket.gaierror(socket.EAI_NONAME, "getaddrinfo() returned no address")
     errors = []
     for index, (address, address_port) in enumerate(addresses):
         remaining = deadline - loop.time()
@@ -425,6 +434,27 @@ def _fmt_addr(addr):
     return "[%s]:%d" % (host, port) if ":" in host else "%s:%d" % (host, port)
 
 
+def _listen_address(sockaddr):
+    """A getsockname() result as ``host:port``, a link-local scope written as its number (``[fe80::2%2]:P``)."""
+    host = sockaddr[0].split("%", 1)[0]
+    if len(sockaddr) >= 4 and sockaddr[3]:
+        host = "%s%%%d" % (host, sockaddr[3])
+    return _fmt_addr((host, sockaddr[1]))
+
+
+def _print_address(sockaddrs, stream):
+    """Write every listening address as one line, in the order given, and flush it.
+
+    ``sockaddrs`` are getsockname() results. The scope of an IPv6 address is written as its number: the
+    textual zone differs between Python versions and platforms, and a name that cannot be encoded must not
+    fail the write. A stream that cannot be written to raises OSError (or ValueError, when it is closed).
+    """
+    if stream is None:  # pythonw.exe, or started with standard output closed
+        raise OSError(errno.EBADF, "no standard output")
+    stream.write(" ".join(_listen_address(sockaddr) for sockaddr in sockaddrs) + "\n")
+    stream.flush()
+
+
 def _loggable(text):
     """``text`` with backslashes and every non-ASCII character written as escapes, for the log.
 
@@ -436,6 +466,14 @@ def _loggable(text):
     return text.encode("unicode_escape").decode("ascii")
 
 
+class _EscapingFormatter(logging.Formatter):
+    """A traceback quotes source lines and exception text, which can carry what _loggable() escapes."""
+
+    def formatException(self, exc_info):
+        text = logging.Formatter.formatException(self, exc_info)
+        return "\n".join("    " + _loggable(line) for line in text.split("\n"))
+
+
 def _is_loopback(host):
     try:
         return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
@@ -444,10 +482,19 @@ def _is_loopback(host):
 
 
 async def _listen(host, port):
-    """Listening sockets made like asyncio's create_server() does (one per address, non-blocking)."""
-    loop = asyncio.get_event_loop()
-    infos = await loop.getaddrinfo(host or None, port, family=socket.AF_UNSPEC,
-                                   type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    """Listening sockets made like asyncio's create_server() does (one per address, non-blocking).
+
+    The only await is the address lookup, before any socket exists. An IP literal is resolved without
+    it (no executor thread, so a thread limit cannot stop the proxy from starting); a name, an empty
+    host and a zoned literal (its interface name needs resolving) still go through the loop.
+    """
+    flags = socket.AI_PASSIVE
+    if host and "%" not in host and _is_ip_literal(host):
+        infos = socket.getaddrinfo(host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM,
+                                   flags=flags | socket.AI_NUMERICHOST)
+    else:
+        infos = await asyncio.get_event_loop().getaddrinfo(
+            host or None, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM, flags=flags)
     sockets = []
     completed = False
     try:
@@ -482,11 +529,22 @@ async def _listen(host, port):
     return sockets
 
 
+def _close_accepted(accept):
+    """Close the connection a finished accept holds, if any; return the exception it ended with (retrieved)."""
+    if accept.cancelled():
+        return None
+    exc = accept.exception()
+    if exc is None:
+        accept.result()[0].close()
+    return exc
+
+
 class Socks5Server:
     """Listens for SOCKS5 clients and serves each one in its own coroutine.
 
-    On Windows (``_own_accept``) it owns the listening sockets and accepts on them itself, because
-    asyncio's server closes its socket for good after one failed accept (CPython gh-93821).
+    It owns the listening sockets and accepts on them itself. asyncio's server on the Windows Proactor loop
+    closes its socket for good after one failed accept (CPython gh-93821); on the selector loops (Linux,
+    macOS) it spins, with a traceback per try, when out of descriptors.
     """
 
     def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, credentials=None,
@@ -498,13 +556,28 @@ class Socks5Server:
         self.handshake_timeout = handshake_timeout
         self.connect_timeout = connect_timeout
         self.idle_timeout = idle_timeout
-        self._server = None
         self._tasks = set()
         self._closing = False
-        self._own_accept = _OWN_ACCEPT  # tests set it to exercise the own accept loop on Linux
-        self._sockets = []  # own listening sockets
+        self._sockets = []  # listening sockets
         self._accept_tasks = []
         self._listeners_lost = None  # future, set by start(): resolved when an accept loop ends outside stop()
+        self._freed = None  # future, created when an accept waits for resources: resolved when a client ends
+        self._seen_errors = set()
+
+    def _first_time(self, exc):
+        """True the first time this server sees ``exc``'s type raised at its innermost code location.
+
+        A traceback is only worth printing once per place: a flood of the same bug would otherwise
+        write one per client. The set grows with distinct code locations, not with clients.
+        """
+        tb = exc.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        key = (type(exc), None if tb is None else (tb.tb_frame.f_code.co_filename, tb.tb_lineno))
+        if key in self._seen_errors:
+            return False
+        self._seen_errors.add(key)
+        return True
 
     @property
     def active_connections(self):
@@ -519,30 +592,32 @@ class Socks5Server:
         and exits. The accept tasks are created without a suspension after start()'s last await.
         """
         self._listeners_lost = asyncio.get_event_loop().create_future()
-        if self._own_accept:
-            self._sockets = await _listen(self.host, self.port)
-            socks = self._sockets
-        else:
-            self._server = await asyncio.start_server(
-                self._on_connect, self.host, self.port, limit=BUFFER_SIZE)
-            socks = self._server.sockets
-        for sock in socks:
+        self._sockets = await _listen(self.host, self.port)
+        for sock in self._sockets:
             addr = sock.getsockname()
-            log.info("listening on %s (%s)", _fmt_addr(addr),
+            log.info("listening on %s (%s)", _listen_address(addr),
                      "username/password authentication" if self.credentials else "no authentication")
             if not self.credentials and not _is_loopback(addr[0]):
                 log.warning("%s is not a loopback address and authentication is off: "
                             "anyone who can reach it can use this proxy", _fmt_addr(addr))
-        self.port = socks[0].getsockname()[1]
+        self.port = self._sockets[0].getsockname()[1]
         for sock in self._sockets:
+            addr = sock.getsockname()  # before the task exists: a failure here must not leave one untracked
             task = asyncio.ensure_future(self._accept_loop(sock))
-            task.add_done_callback(lambda task, addr=sock.getsockname(): self._accept_ended(task, addr))
+            task.add_done_callback(lambda task, addr=addr: self._accept_ended(task, addr))
             self._accept_tasks.append(task)
 
     def _accept_ended(self, task, addr):
         # The outcome is fetched first: nothing below may keep it from being retrieved.
         exc = None if task.cancelled() else task.exception()
         if self._closing:
+            if exc is not None:
+                try:
+                    text = _loggable(str(exc))
+                except Exception:
+                    text = "?"
+                log.debug("accept loop on %s ended during shutdown: %s: %s",
+                          _fmt_addr(addr), type(exc).__name__, text)
             return
         try:
             if exc is not None:
@@ -566,15 +641,30 @@ class Socks5Server:
         """
         loop = asyncio.get_event_loop()
         failures = 0
+        batch = 0
         while True:
+            # Armed before the accept, and this future kept: a client that ends while the accept is under way
+            # has freed a descriptor, and that must not be missed by a later wait on a newer future.
+            if self._freed is None or self._freed.done():
+                self._freed = loop.create_future()
+            armed = self._freed
+            # Held, and shielded from the loop's own cancellation: cancelling a sock_accept whose result has
+            # already been set loses the connection, so _withdraw decides what to do with it.
+            accept = asyncio.ensure_future(loop.sock_accept(listener))
             try:
-                conn, address = await loop.sock_accept(listener)
+                conn, address = await asyncio.shield(accept)
             except asyncio.CancelledError:
+                failure = await self._withdraw(accept)
+                if failure is not None:  # the accept's own end reaches _accept_ended, as it did before
+                    raise failure
                 raise
             except OSError as exc:
                 log.debug("accept failed: %s: %s", type(exc).__name__, exc)
                 if exc.errno in _ACCEPT_RESOURCE_ERRNOS:
-                    await asyncio.sleep(ACCEPT_RETRY_DELAY)
+                    # Out of descriptors or memory: wait until a client ends and frees some, at most
+                    # ACCEPT_RETRY_DELAY; at once if one has ended since the accept began.
+                    if not armed.done():
+                        await asyncio.wait([armed], timeout=ACCEPT_RETRY_DELAY)
                 elif _client_went_away(exc):
                     await asyncio.sleep(0)
                 else:
@@ -595,8 +685,39 @@ class Socks5Server:
                 self._tasks.discard(task)
                 if not started:  # cancelled before it ever ran: nothing owns the socket
                     conn.close()
+                if self._freed is not None and not self._freed.done():
+                    self._freed.set_result(None)
 
             task.add_done_callback(finished)
+            batch += 1
+            if batch >= ACCEPT_BATCH:  # after the callback: a cancellation here must orphan nothing
+                batch = 0
+                await asyncio.sleep(0)
+
+    @staticmethod
+    async def _withdraw(accept):
+        """Settle an accept the loop stopped waiting for, because the loop was cancelled; return how it failed.
+
+        A connection it already holds is closed; one that arrives later is closed by a done callback. Whatever
+        it ends with is retrieved. The yields give an accept that has just completed the iterations it needs
+        to hand over its result (cancelling it first would lose the connection); an accept that is still
+        pending is cancelled, and one that answers with an exception rather than a cancellation returns it.
+        """
+        failure = None
+        try:
+            for _ in range(2):
+                if accept.done():
+                    break
+                await asyncio.sleep(0)
+            if not accept.done():
+                accept.cancel()
+                await asyncio.sleep(0)
+        finally:
+            if accept.done():
+                failure = _close_accepted(accept)
+            else:
+                accept.add_done_callback(_close_accepted)
+        return failure
 
     async def _serve_accepted(self, conn, address, started):
         started.append(True)
@@ -605,8 +726,14 @@ class Socks5Server:
         except asyncio.CancelledError:
             conn.close()
             raise
-        except Exception:  # e.g. the client reset already; nothing owns the socket yet
+        except OSError as exc:  # the client went away before there was a stream
             conn.close()
+            log.debug("%s: dropped before the handshake: %r", _fmt_addr(address), exc)
+            return
+        except Exception as exc:  # a bug, not a disconnect
+            conn.close()
+            log.error("%s: unexpected error while setting up the connection (%s)", _fmt_addr(address),
+                      type(exc).__name__, exc_info=True if self._first_time(exc) else None)
             return
         # The transport cannot ask a client that has already reset for its address; accept knew it.
         await self._serve(reader, writer, address)  # its finally closes the writer
@@ -615,14 +742,7 @@ class Socks5Server:
         """Stop listening, cancel every client coroutine and wait until they are gone."""
         self._closing = True
         # Before the listeners are closed, so that no pending accept runs on a closed socket.
-        # Cancelled repeatedly for the same reason as the clients below.
-        for _ in range(20):
-            tasks = [task for task in self._accept_tasks if not task.done()]
-            if not tasks:
-                break
-            for task in tasks:
-                task.cancel()
-            await asyncio.wait(tasks, timeout=0.25)
+        await _cancel_until_done(lambda: [task for task in self._accept_tasks if not task.done()])
         loop = asyncio.get_event_loop()
         for sock in self._sockets:
             try:
@@ -635,35 +755,9 @@ class Socks5Server:
                 sock.close()
             except OSError:
                 pass
-        if self._server is not None:
-            self._server.close()
-        # Cancel repeatedly, not once: on Python 3.8-3.11 asyncio.wait_for() can swallow a
-        # cancellation that arrives just as the awaited coroutine finishes, and that client
-        # task would then carry on (up to idle_timeout) instead of ending.
-        for _ in range(20):
-            tasks = list(self._tasks)
-            if not tasks:
-                break
-            for task in tasks:
-                task.cancel()
-            await asyncio.wait(tasks, timeout=0.25)
-        if self._server is not None:
-            await self._server.wait_closed()
-
-    def _on_connect(self, reader, writer):
-        # A plain callback (not a coroutine function) so that we own the Task and can
-        # cancel it on shutdown, without asyncio.current_task() which needs Python 3.7.
-        if self._closing:
-            writer.close()
-            return
-        task = asyncio.ensure_future(self._serve(reader, writer))
-        self._tasks.add(task)
-
-        def finished(task):
-            self._tasks.discard(task)
-            close_writer(writer)  # backstop, e.g. for a task cancelled before it ever ran
-
-        task.add_done_callback(finished)
+        # Not filtered on done(): a client leaves _tasks in its done callback, so an empty set means
+        # every cleanup has run.
+        await _cancel_until_done(lambda: list(self._tasks))
 
     async def _serve(self, reader, writer, address=None):
         """One client from accept to close. Never raises except CancelledError."""
@@ -686,8 +780,11 @@ class Socks5Server:
                 raise
             except Exception as exc:
                 rep = rep_for_exception(exc)
-                log.info("%s -> %s: connect failed, REP 0x%02x (%s: %s)",
-                         peer, target, rep, type(exc).__name__, _loggable(str(exc)))
+                expected = isinstance(exc, _NETWORK_FAILURES)
+                log.log(logging.INFO if expected else logging.ERROR,
+                        "%s -> %s: connect failed, REP 0x%02x (%s: %s)",
+                        peer, target, rep, type(exc).__name__, _loggable(str(exc)),
+                        exc_info=True if not expected and self._first_time(exc) else None)
                 writer.write(encode_reply(rep))
                 await writer.drain()
                 return
@@ -705,8 +802,9 @@ class Socks5Server:
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError) as exc:
             # client hung up or stalled during the handshake, or vanished before our reply
             log.info("%s: dropped: %r", peer, exc)
-        except Exception:
-            log.exception("%s: unexpected error", peer)
+        except Exception as exc:
+            log.error("%s: unexpected error (%s)", peer, type(exc).__name__,
+                      exc_info=True if self._first_time(exc) else None)
         finally:
             close_writer(writer)
             close_writer(remote_writer)
@@ -766,6 +864,9 @@ def _parse_args(argv):
                         help="log connections and errors to stderr (default: no output at all)")
     parser.add_argument("--auth", action="store_true",
                         help="require RFC 1929 username/password authentication (default: off)")
+    parser.add_argument("--print-address", action="store_true",
+                        help="once listening, print every listening address on one line to stdout "
+                             "(e.g. 127.0.0.1:41234; useful with --port 0)")
     parser.add_argument("--version", action=_VersionAction)
     args = parser.parse_args(argv)
     if args.host == "":
@@ -793,7 +894,31 @@ def _parse_args(argv):
     return args
 
 
-async def _run(server):
+async def _cancel_until_done(tasks, rounds=20, interval=0.25):
+    """Cancel every task that has not finished and wait until all have, for at most ``rounds`` rounds.
+
+    ``tasks`` is a list, of which the unfinished ones are cancelled, or a function returning the tasks
+    to cancel in each round, for a caller that decides for itself when a task counts as gone.
+
+    Cancelled repeatedly, not once: on Python 3.8-3.11 asyncio.wait_for() can swallow a cancellation
+    that arrives just as the awaited coroutine finishes, and that task would carry on. Bounded, so a
+    task that never ends cannot hold the caller up for ever. The caller's own cancellation is not
+    caught: it raises out of the wait.
+    """
+    for _ in range(rounds):
+        pending = tasks() if callable(tasks) else [task for task in tasks if not task.done()]
+        if not pending:
+            return
+        for task in pending:
+            task.cancel()
+        await asyncio.wait(pending, timeout=interval)
+
+
+async def _run(server, print_address=False):
+    """Run until a stop signal or a lost listener; returns the exit status.
+
+    A stop during startup (a stalled bind-address lookup) ends it at once with status 0.
+    """
     loop = asyncio.get_event_loop()
     stop = asyncio.Event()
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):  # SIGBREAK (Ctrl-Break) exists on Windows only
@@ -815,11 +940,25 @@ async def _run(server):
         except RuntimeError:
             pass  # not the main thread
     stopping = asyncio.ensure_future(stop.wait())
+    starting = asyncio.ensure_future(server.start())
     try:
-        await server.start()
+        await asyncio.wait([stopping, starting], return_when=asyncio.FIRST_COMPLETED)
+        if not starting.done():  # stopped while the bind address was still being looked up
+            log.info("stopped before listening")
+            return 0
+        starting.result()  # a startup error wins over a stop seen in the same iteration
+        if print_address and not stop.is_set() and not server._listeners_lost.done():
+            try:
+                _print_address([sock.getsockname() for sock in server._sockets], sys.stdout)
+            except (OSError, ValueError) as exc:
+                log.error("cannot print the listening addresses: %s: %s", type(exc).__name__, exc)
+                return EXIT_STARTUP_FAILED
         await asyncio.wait([stopping, server._listeners_lost], return_when=asyncio.FIRST_COMPLETED)
     finally:
         stopping.cancel()
+        await _cancel_until_done([starting])
+        if not starting.done():
+            log.warning("startup did not end after repeated cancellation: exiting without it")
     if server._listeners_lost.done():  # a loss wins over a stop seen in the same iteration
         log.error("no longer accepting connections: exiting")
         return EXIT_STARTUP_FAILED
@@ -830,8 +969,9 @@ def main(argv=None):
     """Command-line entry point. Returns the process exit status."""
     args = _parse_args(argv)
     if args.verbose:
-        logging.basicConfig(stream=sys.stderr, level=logging.WARNING,
-                            format="%(asctime)s %(levelname)s %(message)s")
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(_EscapingFormatter("%(asctime)s %(levelname)s %(message)s"))
+        logging.basicConfig(level=logging.WARNING, handlers=[handler])
         log.setLevel(logging.DEBUG)
     else:
         # Silent means silent: no log records, and no Python warnings on stderr either.
@@ -841,7 +981,7 @@ def main(argv=None):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     server = Socks5Server(args.host, args.port, args.credentials)
-    main_task = loop.create_task(_run(server))
+    main_task = loop.create_task(_run(server, args.print_address))
     status = 0
     try:
         status = loop.run_until_complete(main_task)
@@ -857,6 +997,11 @@ def main(argv=None):
         main_task.cancel()
         loop.run_until_complete(asyncio.gather(main_task, return_exceptions=True))
         loop.run_until_complete(server.stop())
+        # Decided after stop(): a loss in the iterations just after a stop signal is logged too.
+        if server._listeners_lost is not None and server._listeners_lost.done():
+            if status != EXIT_STARTUP_FAILED:  # _run logs it when it returns the status itself
+                log.error("no longer accepting connections: exiting")
+            status = EXIT_STARTUP_FAILED
         loop.run_until_complete(loop.shutdown_asyncgens())
         # The loop is deliberately left open and its signal handlers in place: loop.close() takes
         # them away one by one (and closes the wakeup fd first), and a second Ctrl-C or SIGTERM in

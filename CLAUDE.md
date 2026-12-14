@@ -14,11 +14,11 @@ make strict    # same with -X dev -W error (what CI runs on Python 3.7+), about 
 make py36      # full suite on Python 3.6: python3.6 on PATH, PY36=/path/to/python3.6, or Docker
 make counts    # tests per module, for the README table
 make hooks     # use .githooks/ as this clone's git hooks (once per clone)
-python3 proxy.py --port 0 --verbose    # run it; --port 0 picks a free port, shown in the log
+python3 proxy.py --port 0 --verbose    # run it; --port 0 picks a free port, shown in the log; --print-address prints it on stdout
 ```
 
-Slow modules: `test_hardening` (~40 s), `test_cli` (~33 s), `test_integration` (~23 s), `test_fuzz` (~7 s),
-`test_accept` (~6 s). Iterate with `make check` or a single module (`python3 -m unittest tests.test_cli`), run
+Slow modules (measured 2026-12-14 on a 4-vCPU Linux VM under load 7 to 11, so upper bounds): `test_cli` (~48 s),
+`test_hardening` (~38 s), `test_integration` (~11 s), `test_accept` (~8 s), `test_fuzz` (~2 s). Iterate with `make check` or a single module (`python3 -m unittest tests.test_cli`), run
 `make strict` before reporting done.
 
 ## Hard constraints
@@ -32,10 +32,11 @@ Do not break these without an explicit owner decision recorded in `ROADMAP.md` (
    catches the common cases; it cannot prove compatibility: only `make py36` or CI can.
 3. **Cancellation is never swallowed.** In a coroutine, `except asyncio.CancelledError: raise` comes before
    any `except Exception` (CancelledError is an `Exception` before 3.8).
-4. **Silent by default.** A running proxy writes nothing to stdout or stderr without `--verbose`. The only other
-   output is what the user asks for or a usage error: `--help` and `--version` print to stdout and exit 0 without
-   starting the proxy; argparse usage errors print to stderr and exit 2. Clients only ever see a numeric `REP`,
-   never exception text.
+4. **Silent by default.** A running proxy writes nothing to stdout or stderr unless asked: `--verbose` logs to stderr,
+   and `--print-address` writes one line with the listening addresses to stdout once the proxy listens; nothing else
+   ever goes to stdout while it runs. The only other output is what the user asks for or a usage error: `--help` and
+   `--version` print to stdout and exit 0 without starting the proxy; argparse usage errors print to stderr and exit
+   2. Clients only ever see a numeric `REP`, never exception text.
 5. **Scope is four things:** SOCKS5 negotiation, optional RFC 1929, `CONNECT`, forwarding. SOCKS4, `BIND`,
    `UDP ASSOCIATE`, GSSAPI, ACLs, rate limits and connection caps are listed in the README as deliberately
    not implemented: adding any of them is a roadmap decision, not a drive-by change. Never add tunnelling,
@@ -51,10 +52,11 @@ Do not break these without an explicit owner decision recorded in `ROADMAP.md` (
   ("Shutdown cancels until everything has ended"). Do not "clean it up".
 - `Socks5Server.stop()` cancels in a loop (3.8-3.11 `wait_for` can drop a cancellation).
 - `connect_upstream` has its own address loop to keep the errno (`create_connection` loses it).
-- On Windows, `_run` installs `signal.signal()` handlers (the Proactor loop has no `add_signal_handler`), and
-  `Socks5Server` binds its own listening sockets (`_listen`) and accepts in its own loop (`_accept_loop`) instead of
-  using `start_server()`, whose Proactor accept path closes the listener after one failed accept (CPython gh-93821).
-  Both are Windows-only on purpose; the `_own_accept` attribute lets tests run the accept loop on Linux.
+- On Windows, `_run` installs `signal.signal()` handlers (the Proactor loop has no `add_signal_handler`); that part is
+  Windows-only on purpose. `Socks5Server` binds its own listening sockets (`_listen`) and accepts in its own loop
+  (`_accept_loop`) on every platform instead of using `start_server()`: its Proactor accept path closes the listener
+  after one failed accept (CPython gh-93821), and its accept loop retries faster and faster under descriptor
+  exhaustion (M1.17). `_own_accept` no longer exists; there is one accept path, and the tests run it on every platform.
 - Timeouts are module constants and constructor arguments, not command-line flags.
 - `_parse_args` uses `allow_abbrev=False`: options must be spelled out in full (`--verb` is a usage error), so a new
   option can never change what an existing command line means. `Socks5Server(host="")` still binds every interface;

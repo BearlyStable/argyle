@@ -207,32 +207,6 @@ class ShutdownTests(AsyncTestCase):
             with self.subTest(hops=hops):
                 self.run_async(scenario(hops), timeout=8)
 
-    def test_a_connection_accepted_while_stopping_is_closed_at_once(self):
-        """Once stop() has begun, a late accept must not start a client task."""
-        async def scenario():
-            server = proxy.Socks5Server("127.0.0.1", 0)
-            await server.start()
-            await server.stop()
-            writer = FakeRemoteWriter()
-            server._on_connect(FakeReader(b"\x05\x01\x00"), writer)
-            self.assertTrue(writer.closed)
-            self.assertEqual(server.active_connections, 0)
-        self.run_async(scenario())
-
-    def test_a_task_cancelled_before_it_starts_still_closes_its_client(self):
-        """The done-callback is the backstop when _serve()'s own finally never got to run."""
-        async def scenario():
-            server = proxy.Socks5Server("127.0.0.1", 0)
-            writer = FakeRemoteWriter()
-            server._on_connect(FakeReader(b""), writer)
-            (task,) = server._tasks
-            task.cancel()  # before its first step: the coroutine body never runs
-            await asyncio.wait([task])
-            await asyncio.sleep(0)  # let the done-callback run
-            self.assertTrue(writer.transport.closed)
-            self.assertEqual(server.active_connections, 0)
-        self.run_async(scenario())
-
 
 # --------------------------------------------------------------------------- connecting
 
@@ -716,6 +690,7 @@ class InProcessMainCase(unittest.TestCase):
         # and a silent main() calls logging.disable(CRITICAL), which stays: a later verbose run in this process
         # would capture nothing. Each run starts as a fresh process would (no root handlers, logging enabled)
         # and the logging state is put back afterwards.
+        first_loop = len(self.loops)
         root = logging.getLogger()
         saved_handlers, saved_level, saved_proxy_level = root.handlers[:], root.level, proxy.log.level
         saved_disable = root.manager.disable
@@ -731,6 +706,12 @@ class InProcessMainCase(unittest.TestCase):
             root.setLevel(saved_level)
             proxy.log.setLevel(saved_proxy_level)
             logging.disable(saved_disable)
+        # main() leaves its loop open, so whatever it did not end stays on it: nothing may be left running
+        # (a forgotten stopping.cancel() in _run leaves its stop.wait() task pending, for example).
+        all_tasks = getattr(asyncio, "all_tasks", None) or asyncio.Task.all_tasks  # 3.6 spelling
+        for loop in self.loops[first_loop:]:
+            left = [task for task in all_tasks(loop) if not task.done()]
+            self.assertEqual(left, [], "main() returned with unfinished tasks on its loop")
         return status, out.getvalue(), err.getvalue()
 
 
@@ -779,6 +760,112 @@ class MainInProcessTests(InProcessMainCase):
             self.assertNotEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
 
 
+class _CountedErrors(logging.Handler):
+    """The ERROR records of one logger, to compare with what the log output says."""
+
+    def __init__(self):
+        logging.Handler.__init__(self, level=logging.ERROR)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+class LogForgeryMainTests(InProcessMainCase):
+    """What main() writes for --verbose cannot be made to look like log records by anything an exception carries.
+
+    The message of a record goes through _loggable(); the traceback that follows it is formatted by logging and
+    used to bypass it: an exception text with a newline and a timestamp wrote a line at column 0 that looks like
+    a record (and U+2028, a carriage return or an escape sequence did their own damage on a terminal or in a
+    viewer that splits lines). The exception block is now escaped like a message, line by line, and every line
+    of it is indented, so nothing in it can start a record. The tests use the real logging set-up of main().
+    """
+
+    FORGED_TIMESTAMP = "1999-01-01 00:00:00,000"  # no real record has this one
+    HOSTILE = (u"boom\n%s INFO 10.0.0.1:1 -> bank.example:443: connected from 10.0.0.2:2 (FORGED)"
+               u"\u2028next\r%s ERROR 10.0.0.1:1 (FORGED after a carriage return)\x1b[2J" % (
+                   FORGED_TIMESTAMP, FORGED_TIMESTAMP))
+    RECORD = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} ")
+
+    def setUp(self):
+        InProcessMainCase.setUp(self)
+        self.counted = _CountedErrors()
+        proxy.log.addHandler(self.counted)
+        self.addCleanup(proxy.log.removeHandler, self.counted)
+
+    def assert_cannot_forge(self, err):
+        """Nothing in ``err`` can pass for a record that was not logged, and the exception is still all there."""
+        stray = sorted(set(ch for ch in err if not (ch == "\n" or " " <= ch <= "~")))
+        self.assertEqual(stray, [], "raw non-ASCII or control characters on stderr")
+        lines = err.split("\n")
+        self.assertEqual([line for line in lines if line.startswith("1999-")], [], "a forged record")
+        records = [line for line in lines if self.RECORD.match(line)]
+        errors = [line for line in records if line[24:].startswith("ERROR ")]
+        self.assertEqual(len(errors), len(self.counted.records), err)  # one line per ERROR record that was logged
+        block = [line for line in lines if line.strip() and not self.RECORD.match(line)]
+        self.assertEqual([line for line in block if not line.startswith("    ")], [], "lines of an exception block not indented")
+        text = "\n".join(block)
+        self.assertIn("Traceback (most recent call last):", text)  # the traceback itself is still there ...
+        self.assertTrue(any(line.lstrip().startswith("File ") for line in block), err)  # ... frame by frame
+        self.assertIn("FORGED", text)  # ... and so is the exception's text, defanged
+        self.assertIn("\\u2028", text)
+
+    def test_the_traceback_of_a_startup_error_cannot_forge_a_record(self):
+        """An exception out of start() whose text carries a fake record, U+2028, a carriage return and an escape
+        sequence: --verbose logs it with a traceback; stderr is ASCII, the fake line is not a line of its own and
+        every line of the traceback is indented."""
+        with mock.patch.object(proxy.Socks5Server, "start", side_effect=RuntimeError(self.HOSTILE)):
+            status, out, err = self.run_main("--port", "0", "--verbose")
+        self.assertEqual((status, out), (1, ""))
+        self.assertEqual(len(self.counted.records), 1)
+        self.assert_cannot_forge(err)
+
+    def test_the_traceback_of_an_internal_error_on_the_connect_path_cannot_forge_a_record_and_comes_once(self):
+        """A client whose connect step raises that exception (five times, by a real client on a real socket): five
+        ERROR records, the exception's text escaped in each, one traceback in all (one place), none of it forged."""
+        async def connect_stub(host, port, timeout=None):
+            raise RuntimeError(self.HOSTILE)
+
+        port = free_port()
+        replies = []
+        interrupt = _thread.interrupt_main if WINDOWS else functools.partial(os.kill, os.getpid(), signal.SIGINT)
+
+        def client():
+            try:
+                for attempt in range(5):
+                    deadline = time.time() + scaled(20)
+                    while True:
+                        try:
+                            sock = socket.create_connection(("127.0.0.1", port), 2)
+                            break
+                        except OSError:  # the proxy is not listening yet
+                            if time.time() > deadline:
+                                return
+                            time.sleep(0.05)
+                    with contextlib.closing(sock):
+                        sock.settimeout(10)
+                        sock.sendall(b"\x05\x01\x00")
+                        sock.recv(2)
+                        sock.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x09")
+                        replies.append(sock.recv(64))
+            except OSError as exc:
+                replies.append(exc)
+            finally:
+                interrupt()
+
+        thread = threading.Thread(target=client)
+        thread.daemon = True
+        self.addCleanup(thread.join, 10)
+        with mock.patch.object(proxy, "connect_upstream", connect_stub):
+            thread.start()
+            status, out, err = self.run_main("--port", str(port), "--verbose")
+        self.assertEqual((status, out), (0, ""))
+        self.assertEqual(replies, [b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00"] * 5)
+        self.assertEqual(len(self.counted.records), 5)
+        self.assertEqual(err.count("Traceback"), 1, err)
+        self.assert_cannot_forge(err)
+
+
 class LostListenerMainTests(InProcessMainCase):
     """M4.3 through main(): an accept loop that ends outside stop() ends the proxy with status 1.
 
@@ -792,16 +879,60 @@ class LostListenerMainTests(InProcessMainCase):
 
     def setUp(self):
         InProcessMainCase.setUp(self)
-        patcher = mock.patch.object(proxy, "_OWN_ACCEPT", True)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         self.fail_accept = False
+        self.failure_offset = None  # iterations between the stop and the failure, see time_failure_against_stop
+        self.failure_on_cancel = False  # the accept answers the cancellation by a failure
 
     def prepare_loop(self, loop):
         if self.fail_accept:
             async def sock_accept(listener):
                 raise RuntimeError("injected accept failure")
             loop.sock_accept = sock_accept
+        if self.failure_offset is not None:
+            self.time_failure_against_stop(loop, self.failure_offset)
+        if self.failure_on_cancel:
+            async def sock_accept(listener):
+                try:
+                    await loop.create_future()  # never resolves: only a cancellation ends it
+                except asyncio.CancelledError:
+                    raise RuntimeError("accept failed while stopping")
+            loop.sock_accept = sock_accept
+
+    def time_failure_against_stop(self, loop, offset):
+        """Make the accept fail ``offset`` loop iterations after the stop is delivered (before it for a negative
+        offset), without a real signal: ``_run``'s stop callback is called by hand, once the accept is waiting.
+        The accept fails the way the selector loop's does: a callback sets an exception on the future that
+        sock_accept() awaits."""
+        waiting, stops = [], []
+
+        def fail():
+            for future in waiting:
+                if not future.done():
+                    future.set_exception(RuntimeError("late accept failure"))
+
+        def after(n, what):
+            if n <= 0:
+                what()
+            else:
+                loop.call_soon(after, n - 1, what)
+
+        def stop_and_fail():
+            if offset >= 0:
+                stops[0]()
+                after(offset, fail)
+            else:
+                fail()
+                after(-offset, stops[0])
+
+        async def sock_accept(listener):
+            future = loop.create_future()
+            waiting.append(future)
+            if len(waiting) == 1:
+                loop.call_later(0.05, stop_and_fail)  # the proxy is up and waiting in asyncio.wait()
+            return await future
+
+        loop.sock_accept = sock_accept
+        loop.add_signal_handler = lambda sig, callback, *args: stops.append(callback)
 
     def stop_after(self, delay):
         """Deliver a stop (SIGINT) to this process after ``delay`` seconds, as Ctrl-C would."""
@@ -843,7 +974,40 @@ class LostListenerMainTests(InProcessMainCase):
                 self.assertNotIn(user, err)
                 self.assertNotIn(password, err)
 
-    def test_a_normal_stop_on_the_own_accept_path_is_still_0_and_quiet(self):
+    def test_a_failure_right_after_the_stop_is_reported_and_the_status_says_so(self):
+        """The status always agrees with the log: an accept failure that is logged as "stopped accepting" (ERROR,
+        with its traceback) makes main() return 1, however many loop iterations it comes before or after the
+        stop signal's callback, as long as it is logged at all. Where exactly the window ends depends on the
+        Python version, so the offsets are swept; the failure that comes first must be a loss on any of them."""
+        logged = {}
+        for offset in range(-2, 9):
+            with self.subTest(offset=offset):
+                self.failure_offset = offset
+                status, out, err = self.run_main("--port", "0", "--verbose")
+                self.assertEqual(out, "")
+                logged[offset] = "stopped accepting on 127.0.0.1:" in err
+                if logged[offset]:
+                    self.assertIn("RuntimeError: late accept failure", err)
+                    self.assertIn("Traceback", err)
+                self.assertEqual(status, 1 if logged[offset] else 0,
+                                 "status %d, but the failure %s logged as lost:\n%s"
+                                 % (status, "was" if logged[offset] else "was not", err))
+        self.assertTrue(logged[-2] and logged[0], "a failure before or with the stop must be reported")
+
+    def test_a_failure_while_stop_is_closing_is_not_a_loss(self):
+        """An accept that fails because it is being stopped (here: it answers the cancellation by raising) is
+        no loss: status 0, and no "stopped accepting", ERROR or exit line, silent without --verbose."""
+        self.failure_on_cancel = True
+        self.stop_after(0.5)
+        self.assertEqual(self.run_main("--port", "0"), (0, "", ""))
+        self.stop_after(0.5)
+        status, out, err = self.run_main("--port", "0", "--verbose")
+        self.assertEqual((status, out), (0, ""), err)
+        self.assertIn("listening on 127.0.0.1:", err)
+        for text in ("stopped accepting", "no longer accepting", "ERROR", "WARNING", "Traceback"):
+            self.assertNotIn(text, err)
+
+    def test_a_normal_stop_is_still_0_and_quiet(self):
         """Control: with a working accept loop a stop is status 0 and nothing is reported as lost."""
         for argv in (("--port", "0"), ("--port", "0", "--verbose")):
             with self.subTest(argv=argv):
@@ -1163,10 +1327,10 @@ class ShutdownProcessTests(unittest.TestCase):
 @unittest.skipUnless(resource is not None and hasattr(resource, "prlimit"),
                      "needs resource.prlimit() to lower the proxy's descriptor limit (Linux)")
 class DescriptorExhaustionTests(unittest.TestCase):
-    """When accept() fails with EMFILE, asyncio pauses the listener and retries once a second.
+    """When accept() fails with EMFILE, the proxy's accept loop waits (until a client ends, at most a second)
+    and retries.
 
-    proxy.py has no EMFILE code of its own: what this pins down is asyncio's pause-and-retry behaviour
-    as the proxy uses it, and that the proxy neither dies nor keeps the descriptors it already
+    What this pins down is that the proxy neither dies nor keeps the descriptors it already
     accepted once those clients are gone, so it serves again by itself. Silent mode: there is
     nothing on stderr to flood.
 
@@ -1239,6 +1403,12 @@ class AcceptExhaustionTests(unittest.TestCase):
             time.sleep(0.05)
         return False
 
+    @staticmethod
+    def stderr_tail(errfile, size=3000):
+        """The last ``size`` characters of the child's stderr file, for a failure message."""
+        errfile.seek(0)
+        return errfile.read().decode("utf-8", "replace")[-size:]
+
     def start_verbose_proxy(self, errfile):
         """proxy.py --verbose with stderr in a file (a pipe nobody reads would block the proxy)."""
         port = free_port()
@@ -1283,9 +1453,17 @@ class AcceptExhaustionTests(unittest.TestCase):
                                     "no failed accept was logged: the proxy was not out of descriptors")
             self.assertIsNone(process.poll(), "the proxy exited while out of descriptors")
             send_stop(process)
-            self.assertEqual(process.wait(timeout=scaled(10)), 0)
+            try:
+                status = process.wait(timeout=scaled(10))
+            except subprocess.TimeoutExpired:
+                self.fail("the proxy did not exit after the stop; the end of its stderr:\n%s"
+                          % self.stderr_tail(errfile))
+            self.assertEqual(status, 0, "exit status %r after the stop; the end of its stderr:\n%s"
+                             % (status, self.stderr_tail(errfile)))
             errfile.seek(0)
-            self.assertFalse(b"Traceback" in errfile.read(), "a traceback after the stop")
+            self.assertFalse(b"Traceback" in errfile.read(),
+                             "a traceback after the stop; the end of the proxy's stderr:\n%s"
+                             % self.stderr_tail(errfile))
 
     def test_a_freed_descriptor_serves_a_new_client_before_the_abandoned_ones(self):
         """M1.17: the proxy is full (every descriptor held by a client it greeted), 30 more clients wait in

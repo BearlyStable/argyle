@@ -179,7 +179,6 @@ class AsyncGuardTests(AsyncTestCase):
 
     def test_the_proxys_own_listener_on_all_interfaces_is_refused(self):
         server = proxy.Socks5Server("0.0.0.0", 0)
-        server._own_accept = True
         with self.assertRaises(loopback.NonLoopbackBind):
             self.run_async(server.start())
         self.assertEqual(len(loopback.take_violations()), 1)

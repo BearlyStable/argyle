@@ -23,7 +23,7 @@ from tests.support import AsyncTestCase, proxy
 __all__ = [
     "IntegrationTestCase", "TargetServer", "Reply", "async_test", "free_port",
     "ipv6_loopback_available", "wait_until", "read_all", "abort_with_reset", "current_task",
-    "pending_tasks", "encode_address",
+    "pending_tasks", "is_accept_task", "encode_address",
     "build_request", "connect_request", "greet", "read_reply", "raising", "hang",
     "echo", "banner", "silent", "answer_after_eof", "hold_after_eof", "never_reads",
     "close_immediately", "reset_on_first_data", "send_then_half_close", "pusher",
@@ -89,6 +89,17 @@ def pending_tasks():
     """All unfinished tasks of the running loop (asyncio.all_tasks() is 3.7+, Task.all_tasks() 3.6)."""
     all_tasks = getattr(asyncio, "all_tasks", None) or asyncio.Task.all_tasks
     return set(task for task in all_tasks() if not task.done())
+
+
+def is_accept_task(task):
+    """True if ``task`` is the loop's own ``sock_accept`` coroutine: an accept loop waiting for its next client.
+
+    That wait is normal state of a running proxy, not a leak. On Python 3.6 ``sock_accept`` returns a plain
+    future, which ``all_tasks`` never lists, so there is nothing to recognise there.
+    """
+    get_coro = getattr(task, "get_coro", None)  # 3.8+; the attribute is private before that
+    coro = get_coro() if get_coro is not None else getattr(task, "_coro", None)
+    return getattr(coro, "__qualname__", "").rpartition(".")[2] == "sock_accept"
 
 
 def abort_with_reset(writer):
@@ -375,14 +386,7 @@ async def hang():
 # ---------------------------------------------------------------------------------------------
 
 class IntegrationTestCase(AsyncTestCase):
-    """AsyncTestCase plus proxy, target and client factories whose sockets are always closed.
-
-    ``OWN_ACCEPT`` picks how the proxies of a test accept connections: None is the platform default
-    (asyncio's server on POSIX, the proxy's own accept loop on Windows), True forces the own accept
-    loop and False asyncio's server. It sets ``server._own_accept`` before ``start()``.
-    """
-
-    OWN_ACCEPT = None
+    """AsyncTestCase plus proxy, target and client factories whose sockets are always closed."""
 
     def setUp(self):
         super().setUp()
@@ -413,8 +417,6 @@ class IntegrationTestCase(AsyncTestCase):
     async def start_proxy(self, **kwargs):
         """A Socks5Server on 127.0.0.1 and an ephemeral port (``server.port``)."""
         server = proxy.Socks5Server("127.0.0.1", 0, **kwargs)
-        if self.OWN_ACCEPT is not None:
-            server._own_accept = self.OWN_ACCEPT
         self._proxies.append(server)
         await server.start()
         return server

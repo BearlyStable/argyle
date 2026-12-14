@@ -3,8 +3,7 @@
 Last reviewed on 2026-12-14. See [the team workflow](docs/TEAM.md) and [project constraints](CLAUDE.md).
 Tick an item only with evidence in the repo (a commit, a test, a file); `docs-keeper` checks that.
 
-**Start with [the 2.0.0 code review](#m4-review-of-200).** Keep test listeners on loopback (M4.1) and reject
-empty credential variables when authentication is off (M4.2). The dated audits below describe earlier results.
+**Start with [the 2.0.0 code review](#m4-review-of-200).** Open there: the two usage-error tests under M0.8. The dated audits below describe earlier results.
 
 ## Goals and non-goals
 
@@ -36,7 +35,7 @@ Checked by reading all of `proxy.py`, running the suite and exercising a live in
 | G3 | Met | Only standard-library imports; `test_compat` guards `proxy.py` and, since 2026-10-15, `tests/` (on 3.10+ through `sys.stdlib_module_names`, below that by where the module lives). |
 | G4 | Met | 2026-10-14: only 3.13.9 could be run here. 2026-10-15: the full suite was run at commit 42d0a04 on CPython 3.6.15, 3.7.12 (conda-forge), 3.8.20 to 3.14.8 (python-build-standalone) and 3.15.0, without Docker; all passed except one load-sensitive concurrency test on four versions, since fixed (M0.7). The release candidate was run the same way. Ubuntu 18.04's own 3.6.9 runs the proxy end to end in a VM. On GitHub, CI was green on 3.6 to 3.14 (M0.1). Windows: CI. 2026-12-02: `make strict` on 3.13.15 and 3.14.10 here (M1.13 to M1.16). |
 | G5 | Met | Defaults, `--auth` checks and the non-loopback warning behave as documented. Accepted and documented risks: clear-text RFC 1929, no rate limit, no cap. 2026-12-02: the claim was false for an empty `--host` (`--host "$BIND_ADDR"` with the variable unset bound every interface, open and silent); now a usage error (M1.11). |
-| G6 | Met | With `ulimit -n 64` and 150 idle clients the proxy stayed up and served again as soon as descriptors were free; pinned by a test (M1.1). With `--verbose` that situation floods stderr: asyncio logs one traceback per failed `accept` (re-measured 2026-10-15: about 7,000 to 8,000 tracebacks, over 40,000 lines, in 20 s; the first figure, 1,800 lines, was about 20 times too low); silent mode is unaffected (M1.2). |
+| G6 | Met | With `ulimit -n 64` and 150 idle clients the proxy stayed up and served again as soon as descriptors were free; pinned by a test (M1.1). With `--verbose` that situation floods stderr: asyncio logs one traceback per failed `accept` (re-measured 2026-10-15: about 7,000 to 8,000 tracebacks, over 40,000 lines, in 20 s; the first figure, 1,800 lines, was about 20 times too low); silent mode is unaffected (M1.2). Since 2026-12-14 (M1.17): the proxy's own accept loop replaces asyncio's under descriptor exhaustion, so the retries are bounded and `--verbose` writes one line per failed accept, not a traceback. |
 | G7 | Met | Counts match the README table (`make counts`). The M0.7 review found the fuzz tests rarely got past the first byte and the ERROR-record guard had two blind spots; both fixed with mutation evidence (see M0.7). 2026-12-02: `-W error` cannot fail a leak found by the garbage collector after a test; `make strict` and CI now fail on "Exception ignored" (M1.14). |
 | G8 | Met | No evasion features. MIT licence since 2026-10-17 (M0.4). |
 
@@ -47,6 +46,16 @@ Update (2026-12-02): this work had sat unmerged on `origin/release-1.1.0`; `main
 review found G5 false for an empty `--host`, a test that needed DNS, and a gap in the strict gate (M1.11 to M1.16).
 Because the empty `--host` change breaks what 1.0.0 documented, the release is 2.0.0. Open: the release (M3.2) and
 the Linux `EMFILE` retries (M1.17).
+
+Update (2026-12-14): the Linux `EMFILE` retries are done (M1.17), and M4.1 to M4.10 are done (M4.7 too), and F1 (`--print-address`)
+is done; F2 is not started. Open: M0.8. The next release is 2.1.0 (Decisions).
+
+Reviews: M1.17, M4.3, M4.4, M4.8 and F1 each had a `/challenge` (devils-advocate) pass with "accept with changes".
+Their findings are fixed: M4.3 (the status is decided after the stop, a loss after a stop is logged, the stop and
+cancel paths are tested); M4.4 (a WARNING when startup ignores repeated cancellation, stop-during-startup pins);
+M4.8 (one traceback per place, escaped and indented tracebacks, an empty resolver answer is REP 04 at INFO);
+F1 (the launcher snippet with the EXIT trap and `|| :`, the Popen example, the exit-status caveat, the lost-listener
+guard, wildcard output). M1.17's accept-loop items are still in progress and not yet described here.
 
 Update (2026-12-13): 2.0.0 is released (M3.2). The leak gate's first Windows run found two leaks (M1.18); one of
 them made Windows require Python 3.10. Open: the Linux `EMFILE` retries (M1.17) and minor tooling gaps (M0.8).
@@ -121,12 +130,17 @@ them made Windows require Python 3.10. Open: the Linux `EMFILE` retries (M1.17) 
   unread stderr pipe blocks; a reset on a side paused by backpressure is seen late; kernel socket memory per stalled
   tunnel; a self-chain outlives its client while the far end stays open; the thread pool on 3.13+; the CI
   paragraph (Windows, 3.15) and dated test runs.
-- [ ] **M1.17** On Linux, asyncio's accept loop does not stop at the first `EMFILE`: one wake-up makes up to 101
+- [x] **M1.17** On Linux, asyncio's accept loop does not stop at the first `EMFILE`: one wake-up makes up to 101
   attempts and each schedules its own retry, so the attempts per second (and with `--verbose` the tracebacks) grow
   the longer the exhaustion lasts (measured: 91, 303, 505, 606, 808, 1,111 records per second). Silent mode used about
   1 to 3% of one CPU over two minutes, without growing. Recovery is slow with few free descriptors: connections
   abandoned in the queue are accepted first (one free descriptor, about 55 queued: a new client waited 28 s). Lean: use the proxy's own accept loop (`_accept_loop`, already tested on Linux) there too,
   or accept and document. *architect, then devils-advocate; behaviour change.*
+  Done 2026-12-14: the proxy's own accept loop on every platform (`_accept_loop`, `_listen`); `asyncio.start_server()`
+  is no longer called (test_accept `DefaultAcceptPathTests`). After an out-of-resources error the loop waits for a client
+  connection to end, at most `ACCEPT_RETRY_DELAY` (test_accept `WakeOnReleaseTests`; test_hardening `AcceptExhaustionTests`).
+  Only CPython 3.14 on Linux has run this code here. Python 3.6 to 3.13, 3.15 and Windows run in CI on the next
+  push; do not tag 2.1.0 before that CI run is green. macOS has no CI: one manual run before the tag.
 - [x] **M1.18** Windows leaks found by the leak gate's first Windows run (2026-12-13; it had only run on Linux). All
   tests passed, but every Windows job printed about 29 "unclosed socket" warnings; the October runs had them too.
   Located with `-X tracemalloc=25 -W always::ResourceWarning` on the branch `diag-windows-leaks`:
@@ -148,6 +162,11 @@ them made Windows require Python 3.10. Open: the Linux `EMFILE` retries (M1.17) 
   would also match "Exception ignored" in the first line of a test docstring, `make strict` would not (one shared
   gate script would remove the five copies of the gate: done, `tests/leakgate.py` is used by `make strict` and CI,
   and `compat-runner` runs it; CI and `make strict` now match the same way; a `-v` docstring line with the phrase would still trip both).
+  Not ticked. Done 2026-12-14: the static guards for `create_task`, `wait_closed`, `capture_output` and post-3.6
+  grammar (test_compat); the ask rules for `rm -fr`, `git checkout -- .` and `git restore`, and `git log --output` (`.claude/settings.json`);
+  Actions pinned by commit (`.github/workflows/tests.yml`); `FORCE_COLOR`/`NO_COLOR` isolated (test_environment; the colour test
+  passes with `FORCE_COLOR=1`). Open: the two test_cli usage-error tests that check "nothing listens" after the process has exited
+  (`test_abbreviated_option_is_not_accepted`, `test_empty_host_is_a_usage_error`), so they cannot fail for the reason they state.
 
 ## M2: owner decisions on the non-goals
 
@@ -184,69 +203,100 @@ were not rerun. Keep the single file, standard library and silent defaults.
 
 ### Fix first
 
-- [ ] **M4.1 Keep the test suite on loopback (G7).** [The new accept tests](tests/test_accept.py#L295)
+- [x] **M4.1 Keep the test suite on loopback (G7).** [The new accept tests](tests/test_accept.py#L295)
   start unauthenticated servers on all interfaces with `""` and `None`. The older
   [CLI warning test](tests/test_cli.py#L476) briefly does the same with `0.0.0.0`. Other hosts could use
   the proxy during those tests even though the test clients only dial loopback. Use fake bound addresses
   to test wildcard warnings and return `127.0.0.1` and `::1` from a stub resolver for real two-family tests.
   Cover the control and bind-conflict sockets too. Verify that every real TCP listener in the suite,
   including subprocesses, binds only to loopback and that the warning and bind rollback tests still work.
-- [ ] **M4.2 Distinguish unset credentials from empty values (G5, inherited).**
+  Done 2026-12-14: `tests/loopback.py` (the guard, installed by `tests/__init__.py`) and `tests/test_loopback.py` (26 tests).
+- [x] **M4.2 Distinguish unset credentials from empty values (G5, inherited).**
   Without `--auth`, [`_parse_args`](proxy.py#L713) returned `credentials=None` when `SOCKS5_USER`,
   `SOCKS5_PASS` or both were present but empty, with no other credentials set. This allows unauthenticated
   startup where the README promises exit 2. Check for variable presence and test rejection before any bind.
   Keep the 1–255 byte checks with `--auth` and the open loopback default when both variables are absent.
   Call out the change for launch scripts that export empty placeholders.
+  Done 2026-12-14: `_parse_args` refuses present-but-empty `SOCKS5_USER`/`SOCKS5_PASS` without `--auth` (exit 2, before any bind);
+  tests `test_empty_environment_credentials_without_the_flag_refuse_to_start` (test_cli) and the "present but empty" test in test_protocol.
 
 ### Reliability and compatibility
 
-- [ ] **M4.3 Notice a failed accept task (G6).** [`start`](proxy.py#L517) stores each accept task but
+- [x] **M4.3 Notice a failed accept task (G6).** [`start`](proxy.py#L517) stores each accept task but
   [`_run`](proxy.py#L749) only waits for a signal. Injecting a `RuntimeError` into `sock_accept` on the
   Windows path under Linux ended the only accept task while the process kept waiting. Observe task
   completion, report unexpected failures in verbose mode and exit nonzero if no listener can serve.
   Test one failed listener alongside a healthy one, loss of the last listener and normal cancellation.
   Keep the existing retry policy for transient errors. Resolve this before any switch to that path on Linux (M1.17).
-- [ ] **M4.4 Honour stop signals during startup (G6, inherited).** With `server.start()` held pending,
+  Done 2026-12-14: an accept loop that ends outside `stop()` closes every listener and the proxy exits with status 1
+  (`_accept_ended`, `_run`, `main`; tests in test_accept `LostListenerTests` and `RunLossTests`, test_hardening `LostListenerMainTests`).
+  Not as worded above: a socket error that never stops is retried for ever (decision 2026-12-14), so no listener loss is
+  declared for it, and the proxy does not keep serving on the other listener.
+- [x] **M4.4 Honour stop signals during startup (G6, inherited).** With `server.start()` held pending,
   invoking the registered stop callback left [`_run`](proxy.py#L728) blocked until startup completed.
   The [stuck resolver test](tests/test_hardening.py#L915) covers an upstream lookup after startup.
   Race listener startup against the stop event and clean up both tasks and any partially bound sockets.
   A stalled bind-address lookup plus a stop signal should exit promptly and silently with status 0.
   A genuine bind failure should still exit 1.
-- [ ] **M4.5 Preserve IPv6 interface selection (G1, inherited).** [`connect_upstream`](proxy.py#L305)
+  Done 2026-12-14: `_run` races the startup against the stop event and `_cancel_until_done` ends the startup task
+  (tests/test_startup.py, 22 tests: `StopDuringStartupTests`, `RunTests`, `CancelledStartTests`, `StopDuringStartupProcessTests`).
+- [x] **M4.5 Preserve IPv6 interface selection (G1, inherited).** [`connect_upstream`](proxy.py#L305)
   slices each resolved address to two fields. When a stub returned `('fe80::1', 123, 0, 7)`, the connector
   received only `('fe80::1', 123)`, losing the interface for a link-local address. Extend the
   [zero-scope test](tests/test_protocol.py#L905) with two scopes for the same address. Pass each scope to
   its connection attempt. Retain the shared deadline, error ranking and current wire reply format.
-- [ ] **M4.6 Make `--version` stable for scripts (G8).** `COLUMNS=12 python3 proxy.py --version` printed
+  Done 2026-12-14: `_scoped_host` keeps the zone of each address (proxy.py); tests
+  `test_each_scope_of_a_link_local_address_is_kept_for_its_attempt` (test_protocol) and
+  `test_the_scope_of_a_resolved_address_reaches_the_connecting_socket` (test_hardening).
+- [x] **M4.6 Make `--version` stable for scripts (G8).** `COLUMNS=12 python3 proxy.py --version` printed
   two lines. [The tests](tests/test_cli.py#L517) force a wide terminal while the
   [release job](.github/workflows/tests.yml#L101) compares one exact line. Emit the version independently
   of help wrapping. Check narrow and wide terminals, file and stdin invocation, empty stderr and exit 0.
+  Done 2026-12-14: `_VersionAction` prints one line on stdout; test_cli `test_version_is_one_line_at_any_terminal_width`
+  and the other `VersionTests`; checked by hand with `COLUMNS=12`, `COLUMNS=15` and stdin (`python3 - --version`).
 
 ### Refactoring and test coverage
 
-- [ ] **M4.7 Share task cleanup within [`Socks5Server`](proxy.py#L545).** The two accept paths each
+- [x] **M4.7 Share task cleanup within [`Socks5Server`](proxy.py#L545).** The two accept paths each
   register and discard client tasks. [`stop`](proxy.py#L569) repeats the 20-round cancellation loop.
   Extract task tracking with an explicit cleanup callback and one bounded cancellation helper. Keep
   ownership of raw sockets and stream writers distinct. Run the pre-start cancellation, repeated stop,
   swallowed cancellation and port-reuse tests on both paths where applicable.
-- [ ] **M4.8 Separate network failures from internal errors (G7).** An injected `RuntimeError` in
+  Done 2026-12-14: `stop()` cancels the accept loops, closes the listeners and then cancels the client tasks; each
+  phase goes through `_cancel_until_done` (proxy.py, 20 rounds of 0.25 s), which `_run` uses as well. The helper takes a
+  task list or a callable that is re-read each round. Pinned by test_integration `ShutdownTests` (stop twice:
+  `test_stop_twice_in_a_row_is_quick_and_leaves_nothing_behind`; port re-bound:
+  `test_the_port_can_be_bound_again_right_after_stop`; stop returns after every cleanup:
+  `test_stop_returns_only_after_every_client_was_cleaned_up`; accept loops cancelled before the listeners close:
+  `test_stop_cancels_the_accept_loops_before_closing_the_listeners`), test_hardening `ShutdownTests` (swallowed
+  cancellations: `test_stop_finishes_when_tasks_swallow_several_cancellations`,
+  `test_stop_finishes_whatever_moment_the_cancellation_arrives`) and test_startup `CancelledStartTests` (pre-start
+  cancellation). The duplicated registration across the two accept paths ended with M1.17. The separate `_track` helper
+  was not added: one path is left, and the architect judged it not worth it.
+- [x] **M4.8 Separate network failures from internal errors (G7).** An injected `RuntimeError` in
   [`connect_upstream`](proxy.py#L638) produced only an INFO record. [`_serve_accepted`](proxy.py#L556)
   discards the same exception during stream setup. Both escape the [test error collector](tests/support.py#L111).
   Keep expected disconnects quiet and log unexpected errors at ERROR with safe context. Extend the
   [connect](tests/test_protocol.py#L1269) and [stream setup](tests/test_accept.py#L477) tests to check
   the log level, socket cleanup and unchanged numeric replies. Preserve cancellation and default silence.
-- [ ] **M4.9 Isolate test environments (G7, inherited).** [CLI subprocesses](tests/test_cli.py#L42) and
+  Done 2026-12-14: `_NETWORK_FAILURES` decides INFO or ERROR in `_serve`; `_serve_accepted` logs DEBUG or ERROR
+  (tests: test_protocol `InternalErrorLoggingTests`; test_integration `ErrorReplyTests`; test_accept `StreamSetupEndingTests`).
+- [x] **M4.9 Isolate test environments (G7, inherited).** [CLI subprocesses](tests/test_cli.py#L42) and
   [hardening subprocesses](tests/test_hardening.py#L516) each clean the environment separately.
   [In-process tests](tests/test_hardening.py#L639) inherit it. With `SOCKS5_USER=fixture`,
   `MainInProcessTests.test_an_unexpected_startup_error_exits_1_silently` raised `SystemExit(2)` before
   reaching its stub. Share a helper in `tests/support.py` and restore the caller's environment afterwards.
   Verify with either credential exported and with the colour settings from M0.8.
-- [ ] **M4.10 Cover multiline commands in the Git hook (G7).** [`_words`](.claude/hooks/guard_git.py#L31)
+  Done 2026-12-14: `child_env` and `isolated_environ` in `tests/support.py`, used by the CLI, hardening and in-process
+  tests; `tests/test_environment.py` (6 tests), which runs the classes with each credential and colour variable exported.
+- [x] **M4.10 Cover multiline commands in the Git hook (G7).** [`_words`](.claude/hooks/guard_git.py#L31)
   drops newlines before `_simple_commands` can see them. The first blocked fixture in
   [`test_hooks.py`](.claude/hooks/test_hooks.py) passed the guard when placed on the second line of a
   string. Test command boundaries and quoted multiline data without executing the commands. Describe
   the hook's parsing limits in `docs/TEAM.md`. Run the hook tests in one CI job too, since CI
   currently discovers only `tests/` and the hooks run separately under `make check`.
+  Done 2026-12-14: `.claude/hooks/guard_git.py` reads command lines the way a POSIX shell splits them; its tests
+  (`.claude/hooks/test_hooks.py`) run in `make check` and in the CI job "Claude Code hooks"; the limits are in `docs/TEAM.md`.
 
 ### Optional features for owner review
 
@@ -254,8 +304,12 @@ These are proposals. M2 and the decisions on packaging, wildcard listeners and t
 
 | Candidate | User need | Acceptance criteria if approved |
 |-----------|-----------|---------------------------------|
-| **F1. Report bound addresses on request** | With `--port 0`, a launcher must parse verbose logs to learn the assigned ports. [`server.port`](proxy.py#L516) exposes only the first one. | An opt-in startup report lists every bound address and port once after successful startup. Test multiple addresses, a failed bind with no report, and unchanged default silence. |
+| **[x] F1. Report bound addresses on request** | With `--port 0`, a launcher must parse verbose logs to learn the assigned ports. [`server.port`](proxy.py#L516) exposes only the first one. | An opt-in startup report lists every bound address and port once after successful startup. Test multiple addresses, a failed bind with no report, and unchanged default silence. |
 | **F2. Validate configuration without listening** | A deployment script cannot check the final arguments and credential environment without starting the proxy. | A proposed `--check-config` uses the same validation as startup, exits 0 or 2, never prints secrets and performs no DNS lookup or bind. Document that it cannot check port availability. |
+
+Done 2026-12-14: F1 is `--print-address` (Decisions, 2026-12-14). `_print_address` and `_run` in proxy.py, the option in
+`_parse_args`; tests in tests/test_print_address.py (38); README "Reading the address from a script"; CHANGELOG
+Unreleased. No public `Socks5Server` attribute. F2 is not started.
 
 ## Decisions
 
@@ -282,3 +336,4 @@ These are proposals. M2 and the decisions on packaging, wildcard listeners and t
 | 2026-12-14 | M1.17: the proxy's own accept loop (`_listen`, `_accept_loop`) on every platform; `asyncio.start_server()` is no longer used. After an out-of-resources error the loop retries when a client connection closes, at the latest after `ACCEPT_RETRY_DELAY` | Owner. Measured on Linux (3.14): under sustained descriptor exhaustion asyncio's server climbed to a full CPU core within about 3 minutes in silent mode and wrote about 5,500 tracebacks per second with `--verbose`; the own loop makes 1 attempt per second at 0 % CPU and, with the early retry, answered a new client 0.02 s after a descriptor was freed (14 to 55 s before). Rejected: own loop on Linux only (macOS has the same asyncio code, two paths stay), documenting it (contradicts G6), patching asyncio internals. Known cost: bursts of about 1,000 simultaneous connects overflow the 100-connection backlog more often; no fallback path; macOS has no CI |
 | 2026-12-14 | The next release is 2.1.0 | Owner: M4.2 (empty credential variables are a usage error) and M1.17 (the accept implementation on Linux and macOS) are changes a user can notice, without removing documented behaviour |
 | 2026-12-14 | F1 (report the bound addresses on request) is approved for design and implementation; F2 (`--check-config`) is not started | Owner. F1 is opt-in output the user asks for, so it keeps "silent by default"; the option's name and format come from the design and its review |
+| 2026-12-14 | F1 is `--print-address`: once every socket listens, one line on stdout with every listening address (`host:port`, IPv6 in brackets with a numeric zone, IPv4 first, separated by spaces), flushed; no line on a usage error, a failed bind or a stop during startup; a line that cannot be written is a startup failure (exit 1). No public `Socks5Server.addresses`. Hard constraint 4 in `CLAUDE.md` gains the wording "`--print-address` writes one line with the listening addresses to stdout once the proxy listens; nothing else ever goes to stdout while it runs" when F1 lands | Owner, after the architect's design and the devils-advocate review. One line: a launcher reads one line and has everything. Stdout, not a file: nothing on disk, no stale file after `os._exit`. The name is permanent (`allow_abbrev=False`). Rejected: parsing `--verbose`, `--ready-file`, one line per address, printing only the first port, ignoring a failed write, a public attribute (not asked for, a semver commitment, stale after `stop()`) |

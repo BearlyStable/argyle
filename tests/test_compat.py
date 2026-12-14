@@ -558,14 +558,21 @@ class Python36Compatibility(unittest.TestCase):
             "f'{x!r} {x:=10} {x == 1} {x != 1} {x <= 1} {(x)} {d[\"a\"]} {d}'\n"
             "f\"x={x!r:>{10}} {{x=}} \\N{BULLET} {'#'}\"\n"
             "rf'\\{x}' + f'''{d[\"a\"]} {d['b']}''' + F\"{ {'a': 1}['a'] }\"\n"
-            "with (open(a)) as f, (open(b)) as g:\n    pass\n"
-            "with (a):\n    pass\n"
             "@unittest.skipIf(True, 'x')\n@staticmethod\ndef f(a):\n    yield (1, *a)\n    return (1, *a)\n"
             "for x in (*a, *b):\n    pass\n"
             "a[(1, *b)], a[1:2, b]\n")
+        # Parentheses around one context manager are Python 3.6 syntax (an ordinary parenthesized expression), not
+        # the 3.9 form, and must not be flagged. CPython 3.10's parser nevertheless refuses them under
+        # feature_version=(3, 6) ("Parenthesized context managers are only supported in Python 3.9 and greater"),
+        # so the cross-check with ast.parse() skips them on 3.10 only; newer_grammar() runs on them everywhere.
+        parenthesized_36 = "with (open(a)) as f, (open(b)) as g:\n    pass\nwith (a):\n    pass\n"
         if sys.version_info >= (3, 8):
             ast.parse(valid_36, feature_version=(3, 6))
+            if sys.version_info[:2] != (3, 10):
+                ast.parse(parenthesized_36, feature_version=(3, 6))
         self.assertEqual(newer_grammar(valid_36), [])
+        self.assertEqual(newer_grammar(parenthesized_36), [])
+        self.assertEqual(newer_grammar(valid_36 + parenthesized_36), [])
         fstring = "1: f-string with "
         for source, expected in (
                 ("f'{x=}'\n", [fstring + "the '=' specifier (3.8)"]),

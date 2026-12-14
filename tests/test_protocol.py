@@ -975,6 +975,18 @@ class ConnectUpstreamTests(ProtocolTestCase):
                 self.assertIs(self.connect_error(network), exc)
                 self.assertEqual(network.connect_calls, [])
 
+    def test_an_empty_resolver_answer_is_a_network_failure_not_a_value_error(self):
+        """A resolver that answers with no address at all (an empty list) is a failure to find the host, so an
+        OSError (a gaierror, say) that maps to REP 04; it must not escape as a ValueError out of min() of nothing,
+        which the server would log as a bug (ERROR, traceback)."""
+        network = ScriptedNetwork([])
+        exc = self.connect_error(network)  # Exception: the class is what is asserted below
+        self.assertIsInstance(exc, OSError, repr(exc))
+        self.assertNotIsInstance(exc, ValueError, repr(exc))
+        self.assertEqual(proxy.rep_for_exception(exc), 4)  # host unreachable
+        self.assertEqual(len(network.resolve_calls), 1)
+        self.assertEqual(network.connect_calls, [])  # nothing to connect to
+
     def test_hanging_resolution_times_out_and_is_cancelled(self):
         """A resolver that never answers ends in asyncio.TimeoutError within the budget."""
         network = ScriptedNetwork(HANG)
@@ -1271,6 +1283,72 @@ class InternalErrorLoggingTests(ProtocolTestCase):
         self.assertTrue(writer.transport_closed)
         self.assertEqual(relay_calls, [])
 
+    # Not "the types a test happened to name" but a broad list of exception types that can only mean a bug in the
+    # proxy or in the interpreter's state. Each is raised by the connect step and each must be an ERROR with a
+    # traceback; a list of network failures that grows to include one of them must fail here.
+    INTERNAL_TYPES = tuple(sorted(set((
+        ArithmeticError, AssertionError, AttributeError, BufferError, EOFError, ImportError, IndexError,
+        KeyError, LookupError, MemoryError, NameError, NotImplementedError, RecursionError, RuntimeError,
+        TypeError, ValueError, ZeroDivisionError, getattr(asyncio, "InvalidStateError", RuntimeError))),
+        key=lambda kind: kind.__name__))
+
+    def test_every_clearly_internal_exception_type_is_logged_at_error_with_a_traceback(self):
+        """The set of expected failures is an allowlist: ArithmeticError ... ZeroDivisionError (see INTERNAL_TYPES)
+        out of the connect step are each one ERROR record with peer, target, REP, the type's name and a traceback;
+        REP 01 on the wire (04 for ValueError: a bad name), the client closed, nothing relayed."""
+        for kind in self.INTERNAL_TYPES:
+            with self.subTest(exception=kind.__name__):
+                stub = _raising_kinds(kind)
+                with self.assertLogs("socks5", level="ERROR") as captured:
+                    writer = self.serve_on(proxy.Socks5Server(), stub)
+                self.assertEqual(len(captured.records), 1, captured.output)
+                record = captured.records[0]
+                message = record.getMessage()
+                self.assertEqual(record.levelno, logging.ERROR)
+                self.assertIn("127.0.0.1:40000", message)
+                self.assertIn("203.0.113.9:80", message)
+                self.assertIn("REP 0x0%d" % (4 if kind is ValueError else 1), message)
+                self.assertIn(kind.__name__, message)
+                self.assertTrue(record.exc_info and record.exc_info[0] is kind, record.exc_info)
+                self.assertEqual(writer.data, b"\x05\x00" + error_reply(4 if kind is ValueError else 1))
+                self.assertTrue(writer.transport_closed)
+
+    def serve_on(self, server, stub, name=None):
+        """One client on ``server`` (a fresh one on the default writer) whose connect step is ``stub``;
+        the relay must not be reached. Returns the client's writer."""
+        writer = HandlerWriter()
+        request = domain_request(name, 80) if name else ipv4_request(*self.TARGET)
+
+        async def relay_stub(*args):
+            raise AssertionError("relay() should not have been reached")
+
+        patches = [mock.patch.object(proxy, "relay", relay_stub)]
+        if stub is not None:
+            patches.append(mock.patch.object(proxy, "connect_upstream", stub))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            self.run_async(server._serve(FakeReader(greeting(0) + request), writer))
+        return writer
+
+    def test_an_empty_resolver_answer_is_reply_04_logged_at_info_without_a_traceback(self):
+        """getaddrinfo() answering with an empty list (the real connect_upstream, a stubbed resolver): REP 04, one
+        INFO line with no traceback, nothing at WARNING or above. Today a ValueError out of min() makes it an
+        ERROR record with a traceback although the client already gets 04."""
+        network = ScriptedNetwork([])
+        with mock.patch.object(self.loop, "getaddrinfo", network.getaddrinfo):
+            with logged() as records:
+                writer = self.serve_on(proxy.Socks5Server(), None, name="example.test")
+        failed = [r for r in records if "connect failed" in r.getMessage()]
+        self.assertEqual([r.levelno for r in failed], [logging.INFO], [r.getMessage() for r in records])
+        self.assertIn("REP 0x04", failed[0].getMessage())
+        self.assertFalse(failed[0].exc_info)
+        self.assertEqual([r for r in records if r.levelno >= logging.WARNING], [])
+        self.assertEqual(len(network.resolve_calls), 1)
+        self.assertEqual(network.connect_calls, [])
+        self.assertEqual(writer.data, b"\x05\x00" + error_reply(4))
+        self.assertTrue(writer.transport_closed)
+
     def test_network_failures_stay_at_info_without_a_traceback(self):
         """Refused, timed out, resolver, timeout, IDNA errors: one INFO line, no exc_info, nothing at ERROR; REP per table."""
         failures = (
@@ -1307,6 +1385,302 @@ class InternalErrorLoggingTests(ProtocolTestCase):
         self.assertEqual(writer.data, b"\x05\x00")  # the method reply only, no REP
         self.assertTrue(writer.transport_closed)
         self.assertEqual([r.getMessage() for r in records if r.levelno >= logging.INFO], [])
+
+
+# --- connect steps that fail at a known place ---------------------------------------------------------
+#
+# The raise site of an error is the file and line of the innermost frame of its traceback. Every stub below
+# raises on a line of its own (or, for _explode, from one shared line), so a test decides which errors share
+# a site by choosing the stub. Do not merge or reflow these functions.
+
+def _raising_kinds(*kinds):
+    """A connect step that raises ``kinds`` one after the other (a fresh exception each time), always from one line."""
+    pending = list(kinds)
+
+    async def stub(host, port, timeout=None):
+        raise pending.pop(0)("same text")
+    return stub
+
+
+async def _raise_runtime_here(host, port, timeout=None):
+    raise RuntimeError("same text")
+
+
+async def _raise_runtime_there(host, port, timeout=None):
+    raise RuntimeError("same text")
+
+
+def _explode():
+    raise RuntimeError("same text")
+
+
+async def _explode_from_here(host, port, timeout=None):
+    _explode()
+
+
+async def _explode_from_there(host, port, timeout=None):
+    _explode()
+
+
+def _raising_from_file(filename):
+    """A connect step whose RuntimeError is raised on line 2 of ``filename`` (a name only, no such file exists)."""
+    namespace = {}
+    exec(compile("async def stub(host, port, timeout=None):\n    raise RuntimeError('same text')\n",
+                 filename, "exec"), namespace)
+    return namespace["stub"]
+
+
+class RepeatedInternalErrorTests(ProtocolTestCase):
+    """Traceback once per place: one Socks5Server logs the traceback of an internal error the first time it sees
+    that (exception type, raise site) and afterwards the same ERROR line without it.
+
+    Resource exhaustion (RuntimeError("can't start new thread") out of the resolver's executor) hits every
+    request that needs a name looked up: one ERROR record with a traceback per client is a flood many times the
+    size of the one INFO line a descriptor shortage produces. The level, the message, the reply (REP 01) and
+    the closing are the same every time; only the traceback is not repeated. The memory is per server instance,
+    and a different type or a different raise site (file and line of the innermost frame) is a new place.
+    """
+
+    TARGET = ("203.0.113.9", 80)
+
+    def serve_all(self, server, *stubs):
+        """One client per stub on ``server``, in order; returns the ERROR records (exactly one per client).
+
+        Every client must get REP 01 and be closed, whatever was logged."""
+        records = []
+        for stub in stubs:
+            writer = HandlerWriter()
+
+            async def relay_stub(*args):
+                raise AssertionError("relay() should not have been reached")
+
+            with self.assertLogs("socks5", level="ERROR") as captured:
+                with mock.patch.object(proxy, "connect_upstream", stub), mock.patch.object(proxy, "relay", relay_stub):
+                    self.run_async(server._serve(FakeReader(greeting(0) + ipv4_request(*self.TARGET)), writer))
+            self.assertEqual(len(captured.records), 1, captured.output)
+            self.assertEqual(captured.records[0].levelno, logging.ERROR)
+            self.assertEqual(writer.data, b"\x05\x00" + error_reply(1))
+            self.assertTrue(writer.transport_closed)
+            records.append(captured.records[0])
+        return records
+
+    def assert_tracebacks(self, records, expected):
+        """``expected`` is a string of T (the record carries a traceback) and - (it does not), one per record."""
+        got = "".join("T" if record.exc_info else "-" for record in records)
+        self.assertEqual(got, expected, [record.getMessage() for record in records])
+
+    def test_the_same_error_from_the_same_line_gets_its_traceback_only_the_first_time(self):
+        """Three RuntimeErrors from one line: three ERROR records with one and the same message (peer, target,
+        REP, type, text), a traceback on the first only. The clients are answered and closed as before."""
+        records = self.serve_all(proxy.Socks5Server(), *[_raise_runtime_here] * 3)
+        self.assert_tracebacks(records, "T--")
+        self.assertIs(records[0].exc_info[0], RuntimeError)
+        self.assertEqual(len(set(record.getMessage() for record in records)), 1)
+        message = records[0].getMessage()
+        for part in ("127.0.0.1:40000", "203.0.113.9:80", "REP 0x01", "RuntimeError", "same text"):
+            self.assertIn(part, message)
+
+    def test_a_different_type_from_the_same_line_gets_its_traceback_again(self):
+        """RuntimeError, TypeError, RuntimeError, TypeError, KeyError from one line: a traceback for each type the
+        first time, none for a repeat (the memory is not reset by another type in between)."""
+        stub = _raising_kinds(RuntimeError, TypeError, RuntimeError, TypeError, KeyError)
+        records = self.serve_all(proxy.Socks5Server(), *[stub] * 5)
+        self.assert_tracebacks(records, "TT--T")
+        self.assertEqual([record.exc_info[0] for record in records if record.exc_info],
+                         [RuntimeError, TypeError, KeyError])
+
+    def test_the_same_type_from_another_line_gets_its_traceback_again(self):
+        """RuntimeError from two different lines: each line's first occurrence has a traceback, the repeats do
+        not (here, in the order here, here, there, there, here)."""
+        records = self.serve_all(
+            proxy.Socks5Server(), _raise_runtime_here, _raise_runtime_here, _raise_runtime_there,
+            _raise_runtime_there, _raise_runtime_here)
+        self.assert_tracebacks(records, "T-T--")
+
+    def test_the_raise_site_is_the_innermost_frame_not_the_caller(self):
+        """Two connect steps that call the same helper, which raises: the place is the helper's line, so the second
+        caller's error is a repeat (a place keyed on an outer frame, such as the line in _serve or in the caller,
+        would give the same traceback again, or never)."""
+        records = self.serve_all(proxy.Socks5Server(), _explode_from_here, _explode_from_there, _explode_from_here)
+        self.assert_tracebacks(records, "T--")
+        # ... and a line of the same name elsewhere is another place
+        self.assert_tracebacks(self.serve_all(proxy.Socks5Server(), _explode_from_here, _raise_runtime_here), "TT")
+
+    def test_the_same_line_number_in_another_file_is_another_place(self):
+        """The place is file and line: line 2 of two different files is two places (one of them twice)."""
+        first, second = _raising_from_file("first_place.py"), _raising_from_file("second_place.py")
+        records = self.serve_all(proxy.Socks5Server(), first, second, first, second)
+        self.assert_tracebacks(records, "TT--")
+
+    def test_servers_do_not_share_what_they_have_seen(self):
+        """What one Socks5Server has logged says nothing about another (no class or module state): the first error
+        of every instance carries its traceback."""
+        first, second = proxy.Socks5Server(), proxy.Socks5Server()
+        self.assert_tracebacks(self.serve_all(first, _raise_runtime_here, _raise_runtime_here), "T-")
+        self.assert_tracebacks(self.serve_all(second, _raise_runtime_here, _raise_runtime_here), "T-")
+        self.assert_tracebacks(self.serve_all(first, _raise_runtime_here), "-")  # first still remembers
+        self.assert_tracebacks(self.serve_all(proxy.Socks5Server(), _raise_runtime_here), "T")
+
+    def test_a_network_failure_in_between_changes_nothing(self):
+        """Routine failures stay INFO lines without a traceback and do not count as a place: the internal error that
+        follows them still gets its traceback the first time and not the second."""
+        server = proxy.Socks5Server()
+        self.assert_tracebacks(self.serve_all(server, _raise_runtime_here), "T")
+        with logged() as records:
+            writer = HandlerWriter()
+            with mock.patch.object(proxy, "connect_upstream", raising(OSError(errno.ECONNREFUSED, "refused"))):
+                self.run_async(server._serve(FakeReader(greeting(0) + ipv4_request(*self.TARGET)), writer))
+        self.assertEqual([record.levelno for record in records if "connect failed" in record.getMessage()],
+                         [logging.INFO])
+        self.assertEqual(writer.data, b"\x05\x00" + error_reply(5))
+        self.assert_tracebacks(self.serve_all(server, _raise_runtime_here), "-")
+
+
+# --- failures after the connect step, at a known place ---------------------------------------------------------------
+#
+# Same rule as above (each stub raises on a line of its own, or from the shared _explode helper): the catch-all at the
+# end of Socks5Server._serve gets the "traceback once per place" rule of the connect step. The places are the
+# negotiation (a stub for proxy.negotiate) and the relay (a stub for proxy.relay).
+
+async def _relay_fails_here(*args):
+    raise RuntimeError("same text")
+
+
+async def _relay_fails_there(*args):
+    raise RuntimeError("same text")
+
+
+async def _relay_fails_with_type_error(*args):
+    raise TypeError("same text")
+
+
+async def _negotiate_fails_here(*args):
+    raise RuntimeError("same text")
+
+
+async def _relay_explodes(*args):
+    _explode()
+
+
+async def _connect_explodes(host, port, timeout=None):
+    _explode()
+
+
+class RepeatedCatchAllErrorTests(ProtocolTestCase):
+    """M4.8 follow-up: the "unexpected error" ERROR record that ends ``_serve`` for a bug outside the connect step.
+
+    One Socks5Server logs the traceback of an internal error the first time it sees that (exception type, raise
+    site) and afterwards one ERROR line without it, whichever step of the client's life the error came from; the
+    memory is per server instance and shared with the connect step. The line still names the client and the
+    exception type, and both ends are closed every time. (Message assumed: "<peer>: unexpected error ..." with the
+    exception type's name after it; the exact rest is not pinned.)
+    """
+
+    TARGET = ("203.0.113.9", 80)
+
+    def serve_all(self, server, *steps):
+        """One client per step on ``server``, in order; a step is ``(where, stub)`` with where "negotiate", "connect"
+        or "relay": the stub replaces that function and raises. Returns the ERROR records (exactly one per client)."""
+        records = []
+        for where, stub in steps:
+            writer, remote_writer = HandlerWriter(), HandlerWriter(sockname=("192.0.2.5", 1))
+
+            async def connect(host, port, timeout=None):
+                return FakeReader(b""), remote_writer
+
+            async def unreachable(*args, **kwargs):
+                raise AssertionError("a step after the failing one was reached")
+
+            patches = {"negotiate": proxy.negotiate, "connect_upstream": connect, "relay": unreachable}
+            patches[{"negotiate": "negotiate", "connect": "connect_upstream", "relay": "relay"}[where]] = stub
+            with self.assertLogs("socks5", level="ERROR") as captured:
+                with mock.patch.multiple(proxy, **patches):
+                    self.run_async(server._serve(FakeReader(greeting(0) + ipv4_request(*self.TARGET)), writer))
+            self.assertEqual(len(captured.records), 1, captured.output)
+            record = captured.records[0]
+            self.assertEqual(record.levelno, logging.ERROR)
+            self.assertTrue(record.getMessage().startswith("127.0.0.1:40000: ") or where == "connect",
+                            record.getMessage())
+            self.assertTrue(writer.transport_closed)
+            self.assertNotIn(b"same text", writer.data)  # a client only ever sees a REP, never exception text
+            if where == "relay":
+                self.assertTrue(remote_writer.transport_closed)
+            records.append(record)
+        return records
+
+    def assert_tracebacks(self, records, expected):
+        """``expected`` is a string of T (the record carries a traceback) and - (it does not), one per record."""
+        got = "".join("T" if record.exc_info else "-" for record in records)
+        self.assertEqual(got, expected, [record.getMessage() for record in records])
+
+    def test_the_same_error_from_the_same_line_in_the_relay_step_gets_its_traceback_only_the_first_time(self):
+        """Three RuntimeErrors from one line of the relay step: three ERROR records, each saying "unexpected error",
+        the client and the type, a traceback on the first only; everything closed each time."""
+        records = self.serve_all(proxy.Socks5Server(), *[("relay", _relay_fails_here)] * 3)
+        self.assert_tracebacks(records, "T--")
+        self.assertIs(records[0].exc_info[0], RuntimeError)
+        for record in records:
+            self.assertIn("unexpected error", record.getMessage())
+            self.assertIn("127.0.0.1:40000", record.getMessage())
+
+    def test_the_same_error_from_the_same_line_in_the_negotiation_gets_its_traceback_only_the_first_time(self):
+        """The same for a bug in the negotiation: nothing is written to the client, which is closed each time."""
+        records = self.serve_all(proxy.Socks5Server(), *[("negotiate", _negotiate_fails_here)] * 3)
+        self.assert_tracebacks(records, "T--")
+        for record in records:
+            self.assertIn("unexpected error", record.getMessage())
+
+    def test_the_line_without_a_traceback_still_says_what_went_wrong(self):
+        """Without the traceback the record is all there is: it names the exception type (as the connect step's line
+        does) in every repeat too, whatever the step. (Beyond the once-per-place rule: a repeat that read just
+        "<peer>: unexpected error" would not tell the operator whether it is the same bug.)"""
+        for where, stub in (("relay", _relay_fails_here), ("negotiate", _negotiate_fails_here)):
+            with self.subTest(step=where):
+                records = self.serve_all(proxy.Socks5Server(), *[(where, stub)] * 3)
+                self.assert_tracebacks(records, "T--")
+                for record in records:
+                    self.assertIn("RuntimeError", record.getMessage())
+
+    def test_another_step_another_line_or_another_type_gets_its_traceback_again(self):
+        """Places are (type, raise site): relay-here, negotiate-here, relay-here, negotiate-here, relay-there,
+        relay-TypeError(its own line), relay-there, relay-TypeError: a traceback for each place's first occurrence only."""
+        records = self.serve_all(
+            proxy.Socks5Server(), ("relay", _relay_fails_here), ("negotiate", _negotiate_fails_here),
+            ("relay", _relay_fails_here), ("negotiate", _negotiate_fails_here), ("relay", _relay_fails_there),
+            ("relay", _relay_fails_with_type_error), ("relay", _relay_fails_there),
+            ("relay", _relay_fails_with_type_error))
+        self.assert_tracebacks(records, "TT--TT--")
+        self.assertEqual([r.exc_info[0] for r in records if r.exc_info],
+                         [RuntimeError, RuntimeError, RuntimeError, TypeError])
+
+    def test_the_place_is_shared_with_the_connect_step_and_decided_by_the_innermost_frame(self):
+        """The memory is one per server: an error raised from a helper's line in the connect step is a repeat when
+        the relay step raises it from the same helper line, and the other way round."""
+        records = self.serve_all(proxy.Socks5Server(), ("connect", _connect_explodes), ("relay", _relay_explodes))
+        self.assert_tracebacks(records, "T-")
+        records = self.serve_all(proxy.Socks5Server(), ("relay", _relay_explodes), ("connect", _connect_explodes),
+                                 ("relay", _relay_explodes))
+        self.assert_tracebacks(records, "T--")
+
+    def test_servers_do_not_share_what_they_have_seen(self):
+        """The first error of every Socks5Server instance carries its traceback; a first server's memory is not
+        reset by a second one."""
+        first, second = proxy.Socks5Server(), proxy.Socks5Server()
+        self.assert_tracebacks(self.serve_all(first, *[("relay", _relay_fails_here)] * 2), "T-")
+        self.assert_tracebacks(self.serve_all(second, *[("relay", _relay_fails_here)] * 2), "T-")
+        self.assert_tracebacks(self.serve_all(first, ("relay", _relay_fails_here)), "-")
+
+    def test_routine_endings_do_not_count_as_a_place(self):
+        """A client that hangs up (or the relay's OSError) is an INFO line "dropped", not an ERROR, and it does not use
+        up a place: the internal error that follows still gets its traceback once."""
+        server = proxy.Socks5Server()
+        writer = HandlerWriter()
+        with logged() as records:
+            with mock.patch.object(proxy, "negotiate", raising(OSError(errno.ECONNRESET, "reset"))):
+                self.run_async(server._serve(FakeReader(b""), writer))
+        self.assertEqual([r.levelno for r in records if "dropped" in r.getMessage()], [logging.INFO])
+        self.assertEqual([r for r in records if r.levelno >= logging.ERROR], [])
+        self.assert_tracebacks(self.serve_all(server, *[("negotiate", _negotiate_fails_here)] * 2), "T-")
 
 
 class HandlerTests(ProtocolTestCase):
@@ -1995,19 +2369,6 @@ class FakeBoundSocket(object):
         pass
 
 
-class FakeListeningServer(object):
-    """Stands in for the object ``asyncio.start_server`` returns, reporting made-up bound addresses."""
-
-    def __init__(self, addresses):
-        self.sockets = [FakeBoundSocket(address) for address in addresses]
-
-    def close(self):
-        pass
-
-    async def wait_closed(self):
-        pass
-
-
 class OpenProxyWarningTests(AsyncTestCase):
     """start() warns once per listening address that is not loopback when authentication is off.
 
@@ -2015,13 +2376,8 @@ class OpenProxyWarningTests(AsyncTestCase):
     such a socket: an unauthenticated proxy must not be reachable from other hosts even for a moment (G7).
     """
 
-    OWN_ACCEPT = False  # True: the path the proxy takes on Windows (_listen and its own accept loop)
-
     def start_on(self, addresses, **options):
         """Start a server that "listens" on ``addresses``; returns ``(server, WARNING messages, INFO messages)``."""
-        async def start_server(*args, **kwargs):
-            return FakeListeningServer(addresses)
-
         async def listen(host, port):
             return [FakeBoundSocket(address) for address in addresses]
 
@@ -2029,9 +2385,7 @@ class OpenProxyWarningTests(AsyncTestCase):
             await asyncio.sleep(3600)
 
         server = proxy.Socks5Server("127.0.0.1", 0, **options)
-        server._own_accept = self.OWN_ACCEPT
-        with mock.patch.object(asyncio, "start_server", start_server), \
-                mock.patch.object(proxy, "_listen", listen), \
+        with mock.patch.object(proxy, "_listen", listen), \
                 mock.patch.object(server, "_accept_loop", accept_loop):
             with self.assertLogs("socks5", level="INFO") as captured:
                 self.run_async(server.start())
@@ -2081,12 +2435,6 @@ class OpenProxyWarningTests(AsyncTestCase):
         """``server.port`` follows the first fake socket (a stand-in check that start() read the addresses)."""
         server, _, _ = self.start_on([("127.0.0.1", 4321), ("::1", 4322, 0, 0)])
         self.assertEqual(server.port, 4321)
-
-
-class OpenProxyWarningOwnAcceptTests(OpenProxyWarningTests):
-    """The same warnings when the proxy makes and accepts on its own listening sockets, the only way on Windows."""
-
-    OWN_ACCEPT = True
 
 
 if __name__ == "__main__":

@@ -277,11 +277,44 @@ def send_userpass(sock, username, password):
     return recv_exact(sock, 2)
 
 
+# Lines that make a child note, in a file, every socket it binds or listens on, before the real call. A test that
+# claims "nothing was bound" reads the file after the exit: unlike a connect made afterwards, it sees a socket the
+# child opened and closed again. (asyncio's create_server() and the proxy's own _listen() go through socket.bind.)
+BIND_RECORDER = """\
+import socket
+
+RECORD = %(record)r
+
+
+def note(text):
+    with open(RECORD, "a") as handle:
+        handle.write(text + "\\n")
+
+
+def recording(real, name):
+    def wrapper(self, *args):
+        note("%%s %%r" %% (name, args[0] if args else None))
+        return real(self, *args)
+    return wrapper
+
+
+socket.socket.bind = recording(socket.socket.bind, "bind")
+socket.socket.listen = recording(socket.socket.listen, "listen")
+"""
+
+# The real proxy.py, run as __main__ (so the real _exit() and the real sockets) behind the recorder.
+RECORDED_PROXY = BIND_RECORDER + """\
+import runpy
+import sys
+
+sys.argv[0] = %(proxy)r
+runpy.run_path(%(proxy)r, run_name="__main__")
+"""
+
 # A child that runs the real CLI (argument parsing, logging to stderr, signals, exit status) but whose listener
-# is fake: nothing is opened, the "bound" addresses are made up. ``own_accept`` picks which code path of
-# Socks5Server.start() runs: asyncio.start_server() is faked, or _listen() (the Windows path) with an accept
-# loop that only waits. Such a child can be given any --host, even an empty one, without exposing a proxy.
-FAKE_LISTENER = """\
+# is fake: nothing is opened, the "bound" addresses are made up (_listen() returns fake sockets and the accept
+# loop only waits). Such a child can be given any --host, even an empty one, without exposing a proxy.
+FAKE_LISTENER = BIND_RECORDER + """\
 import asyncio
 import sys
 
@@ -306,21 +339,8 @@ class FakeSocket(object):
         pass
 
 
-class FakeServer(object):
-    sockets = [FakeSocket(address) for address in ADDRESSES]
-
-    def close(self):
-        pass
-
-    async def wait_closed(self):
-        pass
-
-
-async def start_server(*args, **kwargs):
-    return FakeServer()
-
-
 async def listen(host, port):
+    note("fake _listen %%r" %% ((host, port),))
     return [FakeSocket(address) for address in ADDRESSES]
 
 
@@ -328,10 +348,8 @@ async def accept_loop(self, listener):
     await asyncio.sleep(3600)
 
 
-asyncio.start_server = start_server
 proxy._listen = listen
 proxy.Socks5Server._accept_loop = accept_loop
-proxy._OWN_ACCEPT = %(own_accept)r
 proxy._exit(proxy.main(sys.argv[1:]))
 """
 
@@ -339,15 +357,36 @@ proxy._exit(proxy.main(sys.argv[1:]))
 class CliTestCase(unittest.TestCase):
     """Helpers that register their own cleanup, so tests cannot leak processes or sockets."""
 
-    def fake_listener_script(self, addresses=(("127.0.0.1", 1080),), own_accept=False):
-        """Path of a script that runs proxy.main() with a fake listener (see FAKE_LISTENER); start it with
-        ``start_proxy(..., script=path, binds=False)``."""
+    def _script_directory(self):
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
-        script = os.path.join(directory, "fake_listener.py")
+        return directory
+
+    def fake_listener_script(self, addresses=(("127.0.0.1", 1080),)):
+        """Path of a script that runs proxy.main() with a fake listener (see FAKE_LISTENER); start it with
+        ``start_proxy(..., script=path, binds=False)``. ``bind_record(path)`` says what the child bound."""
+        script = os.path.join(self._script_directory(), "fake_listener.py")
         with open(script, "w", encoding="utf-8") as handle:
-            handle.write(FAKE_LISTENER % {"root": ROOT, "addresses": list(addresses), "own_accept": own_accept})
+            handle.write(FAKE_LISTENER % {"root": ROOT, "addresses": list(addresses),
+                                          "record": script + ".bound"})
         return script
+
+    def recorded_proxy_script(self):
+        """Path of a script that runs the real proxy.py as __main__ and notes every bind and listen
+        (see RECORDED_PROXY); start it with ``start_proxy(..., script=path)``. ``bind_record(path)`` reads it."""
+        script = os.path.join(self._script_directory(), "recorded_proxy.py")
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write(RECORDED_PROXY % {"proxy": PROXY_PY, "record": script + ".bound"})
+        return script
+
+    @staticmethod
+    def bind_record(script):
+        """What the child of ``script`` noted so far: one line per bind, listen or fake ``_listen`` (a list)."""
+        try:
+            with open(script + ".bound") as handle:
+                return handle.read().splitlines()
+        except FileNotFoundError:
+            return []
 
     def start_proxy(self, *args, **kwargs):
         proc = ProxyProcess(args, **kwargs)
@@ -540,19 +579,18 @@ class BindTests(CliTestCase):
 
     def run_with_fake_bound_addresses(self, addresses, *args, **kwargs):
         """The verbose stderr of a proxy that thinks it is listening on ``addresses`` (getsockname() tuples)."""
-        own_accept = kwargs.pop("own_accept", False)
-        script = self.fake_listener_script(addresses, own_accept)
+        script = self.fake_listener_script(addresses)
         proxy = self.start_proxy("--port", "0", "--verbose", *args, script=script, binds=False, **kwargs)
         proxy.wait_for_stderr(r"listening on")
         status, out, err = proxy.stop()
         self.assertEqual((status, out), (0, b""))
         return err.decode("utf-8")
 
-    def check_open_proxy_warnings(self, own_accept):
+    def test_open_proxy_warning_only_when_non_loopback_and_no_auth(self):
+        """CLI: --verbose warns about an open proxy for a wildcard address without --auth, not for loopback
+        or with --auth. The addresses are faked: no wildcard socket is ever opened."""
         env_auth = child_env(SOCKS5_USER="user", SOCKS5_PASS="pass")
-
-        def run(addresses, *args, **kwargs):
-            return self.run_with_fake_bound_addresses(addresses, *args, own_accept=own_accept, **kwargs)
+        run = self.run_with_fake_bound_addresses
 
         loopback_only = run([("127.0.0.1", 4321), ("::1", 4322, 0, 0)])
         wildcard = run([("0.0.0.0", 4321)])
@@ -567,16 +605,6 @@ class BindTests(CliTestCase):
         self.assertRegex(mixed, r"WARNING .*0\.0\.0\.0:4322 is not a loopback")
         self.assertIn("listening on 0.0.0.0:4321", wildcard_auth)
         self.assertNotIn("WARNING", wildcard_auth)
-
-    def test_open_proxy_warning_only_when_non_loopback_and_no_auth(self):
-        """CLI: --verbose warns about an open proxy for a wildcard address without --auth, not for loopback
-        or with --auth. The addresses are faked: no wildcard socket is ever opened."""
-        self.check_open_proxy_warnings(own_accept=False)
-
-    def test_open_proxy_warning_on_the_own_accept_path(self):
-        """CLI: the same warnings when the proxy makes its own listening sockets (the only path on Windows):
-        ``_listen`` is faked instead of ``asyncio.start_server``."""
-        self.check_open_proxy_warnings(own_accept=True)
 
     def test_can_listen_on_ipv6_loopback(self):
         """CLI: --host accepts an IPv6 address (::1) and serves on it."""
@@ -732,28 +760,45 @@ class UsageErrorTests(CliTestCase):
         self.assertIn("--frobnicate", self.usage_error("--frobnicate"))
 
     def test_abbreviated_option_is_not_accepted(self):
-        """CLI: --po N is an unrecognised argument (exit status 2, nothing listens), not an alias of --port."""
+        """CLI: --po N is an unrecognised argument (exit status 2), not an alias of --port, and the child never
+        binds or listens (noted by the child itself, so a socket opened and closed again before the exit counts)."""
         port = free_port()
-        err = self.usage_error("--po", str(port))
+        script = self.recorded_proxy_script()
+        err = self.usage_error("--po", str(port), script=script)
         self.assertIn("unrecognized arguments: --po %d" % port, err)
-        with self.assertRaises(OSError):
-            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        self.assertEqual(self.bind_record(script), [])
 
     def test_empty_host_is_a_usage_error(self):
-        """CLI: --host '' and --host= exit 2 naming --host and the wildcards 0.0.0.0 and ::; nothing listens."""
+        """CLI: --host '' and --host= exit 2 naming --host and the wildcards 0.0.0.0 and ::; the child never
+        binds or listens (noted by the child itself: not even a fake listener is asked for)."""
         port = free_port()
         # The child's listener is fake: were the empty host accepted, nothing real would listen on every interface.
-        script = self.fake_listener_script()
         for host_args in (("--host", ""), ("--host=",)):
             with self.subTest(host_args=host_args):
+                script = self.fake_listener_script()
                 err = self.usage_error(*host_args + ("--port", str(port)), script=script, binds=False)
                 message = err.split("error:", 1)[-1]  # the usage line names --host for every error
                 for expected in ("--host", "0.0.0.0", "::"):
                     self.assertIn(expected, message)
-                with self.assertRaises(OSError):
-                    socket.create_connection(("127.0.0.1", port), timeout=2).close()
-                with self.assertRaises(OSError):
-                    socket.create_connection(("::1", port), timeout=2).close()
+                self.assertEqual(self.bind_record(script), [])
+
+    def test_the_bind_record_sees_what_the_child_opens(self):
+        """CLI: the control for the two tests above: the recording scripts do note a real bind and listen, and
+        the fake listener's _listen, so an empty record means something."""
+        port = free_port()
+        script = self.recorded_proxy_script()
+        proxy = self.start_proxy("--port", str(port), script=script)
+        proxy.wait_ready(port)
+        self.assertEqual(proxy.stop()[0], 0)
+        record = self.bind_record(script)
+        self.assertIn("bind %r" % (("127.0.0.1", port),), record)
+        self.assertTrue(any(line.startswith("listen") for line in record), record)
+
+        script = self.fake_listener_script()
+        proxy = self.start_proxy("--port", "0", "--verbose", script=script, binds=False)
+        proxy.wait_for_stderr(r"listening on")
+        self.assertEqual(proxy.stop()[0], 0)
+        self.assertEqual(self.bind_record(script), ["fake _listen %r" % (("127.0.0.1", 0),)])
 
     def test_auth_without_credentials_in_environment(self):
         """CLI: --auth without SOCKS5_USER/SOCKS5_PASS refuses to start instead of running open."""
