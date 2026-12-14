@@ -21,15 +21,17 @@ All notable changes to `proxy.py`. Versions follow [semantic versioning](https:/
   server is no longer used). Under descriptor exhaustion (`EMFILE`) asyncio's server kept retrying faster and faster,
   and with `--verbose` it wrote a traceback for every failed accept. Now the retries are at most one per second, plus
   one each time a client connection ends, so a new client is served as soon as a descriptor is freed, and `--verbose`
-  writes one short line per failed accept instead of a traceback. Known cost: a burst of many simultaneous connects
-  can overflow the 100-connection listen backlog more often than before.
+  writes one short line per failed accept instead of a traceback. A burst of simultaneous connects costs no more than with
+  asyncio's server, and the listen backlog is still 100.
 - **Failures are logged at a level that says what they are** (`--verbose` only, nothing changes without it). A network
   failure (refused or unreachable target, a name that does not resolve, an empty answer from the resolver, a timeout,
   a reset) is `INFO` without a traceback; a client that goes away before its stream is set up is `DEBUG`; any other
   exception is `ERROR`. Its traceback is written the first time that exception type is raised at a given place, once
   per server run; each repeat is one `ERROR` line without a traceback, so a resource shortage cannot flood the log.
-  Tracebacks are escaped and indented like log messages. The `ERROR` line of a failed stream setup names the exception
+  Tracebacks are escaped and indented like log messages. The `ERROR` lines of a client's connection (a failed stream setup, or any other unexpected error) name the exception
   type. Clients get the same numeric reply as before.
+- **The `listening on` line of `--verbose` shows a link-local listener's interface** as a numeric zone, `[fe80::2%2]:P`,
+  the same form as `--print-address`. Before, the zone was left out.
 
 ### Fixed
 

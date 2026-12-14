@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import unittest
+import weakref
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,7 +21,7 @@ if ROOT not in sys.path:
 
 import proxy  # noqa: E402  (must come after the path adjustment above)
 
-__all__ = ["proxy", "ROOT", "AsyncTestCase", "FakeReader", "FakeWriter", "WINDOWS", "GRACEFUL_STOP",
+__all__ = ["proxy", "ROOT", "AsyncTestCase", "HARNESS_TASKS", "FakeReader", "FakeWriter", "WINDOWS", "GRACEFUL_STOP",
            "STOP_SIGNAL_PAIRS", "popen_kwargs", "signal_name", "send_stop", "send_late_signal",
            "stop_signals_of_this_process", "scaled", "ISOLATED_VARIABLES", "child_env", "isolated_environ",
            "isolate_environment"]
@@ -210,6 +211,13 @@ def _drain_loop(loop):
         loop.run_until_complete(asyncio.sleep(0))
 
 
+# The tasks ``AsyncTestCase.run_async`` itself runs on the test's loop, which are not the code under test's. Before
+# Python 3.12 ``asyncio.wait_for`` starts the coroutine it is given as a second, inner task, so while a test body
+# runs there are two: the harness's (waiting for the body) and the body's own. A test that asserts "no task is
+# left behind" must not count the first (``netutil.stray_tasks()`` leaves it out).
+HARNESS_TASKS = weakref.WeakSet()
+
+
 class AsyncTestCase(unittest.TestCase):
     """A TestCase with a private event loop and a hard time limit for coroutines.
 
@@ -252,7 +260,13 @@ class AsyncTestCase(unittest.TestCase):
 
     def run_async(self, coro, timeout=None):
         """Run ``coro`` to completion on the test's loop, failing after ``timeout`` seconds."""
-        return self.loop.run_until_complete(asyncio.wait_for(coro, timeout or self.TIMEOUT))
+        limit = timeout or self.TIMEOUT
+
+        async def harness():
+            HARNESS_TASKS.add((getattr(asyncio, "current_task", None) or asyncio.Task.current_task)())
+            return await asyncio.wait_for(coro, limit)
+
+        return self.loop.run_until_complete(harness())
 
 
 class FakeReader(object):

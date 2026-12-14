@@ -280,10 +280,15 @@ def send_userpass(sock, username, password):
 # Lines that make a child note, in a file, every socket it binds or listens on, before the real call. A test that
 # claims "nothing was bound" reads the file after the exit: unlike a connect made afterwards, it sees a socket the
 # child opened and closed again. (asyncio's create_server() and the proxy's own _listen() go through socket.bind.)
+# What socket.socketpair() does inside is not noted: on Windows it is emulated with a listener on 127.0.0.1 (bind,
+# listen, connect, accept), and every event loop makes one for its self-pipe, so without that exemption an
+# "empty record" test could never pass there, and a bind that is not the proxy's would pass for the proxy's.
 BIND_RECORDER = """\
 import socket
+import threading
 
 RECORD = %(record)r
+INSIDE = threading.local()  # per thread: is this thread in the middle of socket.socketpair()?
 
 
 def note(text):
@@ -293,13 +298,26 @@ def note(text):
 
 def recording(real, name):
     def wrapper(self, *args):
-        note("%%s %%r" %% (name, args[0] if args else None))
+        if not getattr(INSIDE, "socketpair", False):
+            note("%%s %%r" %% (name, args[0] if args else None))
         return real(self, *args)
     return wrapper
 
 
+def unrecorded(real):
+    def socketpair(*args, **kwargs):
+        outer = getattr(INSIDE, "socketpair", False)
+        INSIDE.socketpair = True
+        try:
+            return real(*args, **kwargs)
+        finally:
+            INSIDE.socketpair = outer
+    return socketpair
+
+
 socket.socket.bind = recording(socket.socket.bind, "bind")
 socket.socket.listen = recording(socket.socket.listen, "listen")
+socket.socketpair = unrecorded(socket.socketpair)
 """
 
 # The real proxy.py, run as __main__ (so the real _exit() and the real sockets) behind the recorder.

@@ -3,7 +3,7 @@
 Last reviewed on 2026-12-14. See [the team workflow](docs/TEAM.md) and [project constraints](CLAUDE.md).
 Tick an item only with evidence in the repo (a commit, a test, a file); `docs-keeper` checks that.
 
-**Start with [the 2.0.0 code review](#m4-review-of-200).** Open there: the two usage-error tests under M0.8. The dated audits below describe earlier results.
+**Open first: M1.17.** CI has to run green on the next push, and one manual macOS run is needed, before 2.1.0 is tagged (details in M1.17). The 2.0.0 code review (M4) is done. The dated audits below describe earlier results.
 
 ## Goals and non-goals
 
@@ -48,14 +48,14 @@ Because the empty `--host` change breaks what 1.0.0 documented, the release is 2
 the Linux `EMFILE` retries (M1.17).
 
 Update (2026-12-14): the Linux `EMFILE` retries are done (M1.17), and M4.1 to M4.10 are done (M4.7 too), and F1 (`--print-address`)
-is done; F2 is not started. Open: M0.8. The next release is 2.1.0 (Decisions).
+is done; F2 is not started. Open: the CI run for M1.17 (M0.8 is done since). The next release is 2.1.0 (Decisions).
 
 Reviews: M1.17, M4.3, M4.4, M4.8 and F1 each had a `/challenge` (devils-advocate) pass with "accept with changes".
 Their findings are fixed: M4.3 (the status is decided after the stop, a loss after a stop is logged, the stop and
 cancel paths are tested); M4.4 (a WARNING when startup ignores repeated cancellation, stop-during-startup pins);
 M4.8 (one traceback per place, escaped and indented tracebacks, an empty resolver answer is REP 04 at INFO);
 F1 (the launcher snippet with the EXIT trap and `|| :`, the Popen example, the exit-status caveat, the lost-listener
-guard, wildcard output). M1.17's accept-loop items are still in progress and not yet described here.
+guard, wildcard output). M1.17's accept loop is described in its item (design B).
 
 Update (2026-12-13): 2.0.0 is released (M3.2). The leak gate's first Windows run found two leaks (M1.18); one of
 them made Windows require Python 3.10. Open: the Linux `EMFILE` retries (M1.17) and minor tooling gaps (M0.8).
@@ -140,7 +140,7 @@ them made Windows require Python 3.10. Open: the Linux `EMFILE` retries (M1.17) 
   is no longer called (test_accept `DefaultAcceptPathTests`). After an out-of-resources error the loop waits for a client
   connection to end, at most `ACCEPT_RETRY_DELAY` (test_accept `WakeOnReleaseTests`; test_hardening `AcceptExhaustionTests`).
   Only CPython 3.14 on Linux has run this code here. Python 3.6 to 3.13, 3.15 and Windows run in CI on the next
-  push; do not tag 2.1.0 before that CI run is green. macOS has no CI: one manual run before the tag.
+  push; do not tag 2.1.0 before that CI run is green. macOS has no CI: one manual run before the tag. The accept loop in the tree is design B (the lead's decision after a `/challenge` pass): `_accept_loop` awaits `loop.sock_accept` directly and yields once per `ACCEPT_BATCH` (100) accepts; the wake-up is armed before each accept; `stop()` removes the readers, yields once, then cancels the accept loops and closes the listeners. An intermediate version, one held task per accept, was dropped because each accept cost three loop iterations: 150 simultaneous connects took about 1 s instead of 0.02 s. CI run 49316979167 (commit 7b52487) failed on 3.6 to 3.11 and on Windows for reasons the local runs did not show: the harness's inner task of `wait_for` before 3.12, the Windows socketpair emulation seen by the bind recorders, and `_run`'s pending stop-waiter on 3.6 and 3.7. These fixes are in the working tree and not yet verified by CI: CI has to be green on the next push before 2.1.0 is tagged, and the manual macOS run is still to be done.
 - [x] **M1.18** Windows leaks found by the leak gate's first Windows run (2026-12-13; it had only run on Linux). All
   tests passed, but every Windows job printed about 29 "unclosed socket" warnings; the October runs had them too.
   Located with `-X tracemalloc=25 -W always::ResourceWarning` on the branch `diag-windows-leaks`:
@@ -153,7 +153,7 @@ them made Windows require Python 3.10. Open: the Linux `EMFILE` retries (M1.17) 
   keeps the proxy's socket open (`test_a_sender_is_stalled_while_the_target_does_not_read` on 3.8). Owner decision:
   Windows needs 3.10+ (see Decisions; 8088b1b). CI run 49120908217 on 8088b1b: all 14 jobs green, each log read
   (348 tests everywhere, no "Exception ignored", the reset test ran and passed on Windows 3.10 and 3.14).
-- [ ] **M0.8** Tooling gaps from the 2026-12-02 review (minor): the static 3.6 guard misses
+- [x] **M0.8** Tooling gaps from the 2026-12-02 review (minor): the static 3.6 guard misses
   `subprocess.run(capture_output=...)`, `from asyncio import create_task`, `wait_closed()` and some post-3.6 grammar;
   the ask list misses `rm -fr`, `git checkout -- .` and `git restore .`; the read-only git allow rules permit
   `git log --output=FILE`; actions are pinned by tag, not by commit. From the final 2.0.0 review: `FORCE_COLOR=1` on 3.14 fails
@@ -162,11 +162,12 @@ them made Windows require Python 3.10. Open: the Linux `EMFILE` retries (M1.17) 
   would also match "Exception ignored" in the first line of a test docstring, `make strict` would not (one shared
   gate script would remove the five copies of the gate: done, `tests/leakgate.py` is used by `make strict` and CI,
   and `compat-runner` runs it; CI and `make strict` now match the same way; a `-v` docstring line with the phrase would still trip both).
-  Not ticked. Done 2026-12-14: the static guards for `create_task`, `wait_closed`, `capture_output` and post-3.6
+  Done 2026-12-14: the static guards for `create_task`, `wait_closed`, `capture_output` and post-3.6
   grammar (test_compat); the ask rules for `rm -fr`, `git checkout -- .` and `git restore`, and `git log --output` (`.claude/settings.json`);
   Actions pinned by commit (`.github/workflows/tests.yml`); `FORCE_COLOR`/`NO_COLOR` isolated (test_environment; the colour test
-  passes with `FORCE_COLOR=1`). Open: the two test_cli usage-error tests that check "nothing listens" after the process has exited
-  (`test_abbreviated_option_is_not_accepted`, `test_empty_host_is_a_usage_error`), so they cannot fail for the reason they state.
+  passes with `FORCE_COLOR=1`). The two test_cli usage-error tests (`test_abbreviated_option_is_not_accepted`, `test_empty_host_is_a_usage_error`) now record
+  socket binds in the child while it runs (`BIND_RECORDER`, tests/test_cli.py), and `AcceptExhaustionTests` (tests/test_hardening.py)
+  show the child's stderr tail on failure. Not yet run in CI (see M1.17).
 
 ## M2: owner decisions on the non-goals
 
@@ -333,7 +334,7 @@ Unreleased. No public `Socks5Server` attribute. F2 is not started.
 | 2026-12-13 | 2.0.0 keeps one process per address family: no option to listen on IPv4 and IPv6 at once, `--host '*'` stays undocumented | Owner, before the `v2.0.0` tag: run two processes (`--host 0.0.0.0`, `--host ::`) if both are needed; an explicit option can come later in a minor release without breaking anything |
 | 2026-12-13 | No PyPI package: PR #3 (`packaging-pypi`, 9d5ff4b: `pyproject.toml` and a publishing workflow) closed without merging; the branch was deleted the same day, the commit stays in PR #3 (`refs/pull/3/head`) | Owner: a package conflicts with "one file, nothing to install", and the single file is already published as the asset of each GitHub release, with its SHA-256 |
 | 2026-12-14 | M4.3: an accept loop that ends outside `stop()` (any non-`OSError`, or a cancellation not made by `stop()`) closes every listener and the proxy exits with status 1, the status of a failed start; reported at ERROR with `--verbose` only. Non-`OSError`s from accept are not retried (this includes a one-off `MemoryError` that asyncio's server would survive); the `OSError` retry policy is unchanged, so an `OSError` that never stops is retried forever | Owner, after the design review: the first choice (keep serving on the other listener, exit 0) freed the dead listener's port while the proxy looked healthy (another local process bound it and took a client in a test), was invisible in silent mode, and differed from startup, where one bind conflict fails the whole start. Rejected: keep serving with a later exit 1 (port still freed), a new exit status 3 (one more number for the same advice) |
-| 2026-12-14 | M1.17: the proxy's own accept loop (`_listen`, `_accept_loop`) on every platform; `asyncio.start_server()` is no longer used. After an out-of-resources error the loop retries when a client connection closes, at the latest after `ACCEPT_RETRY_DELAY` | Owner. Measured on Linux (3.14): under sustained descriptor exhaustion asyncio's server climbed to a full CPU core within about 3 minutes in silent mode and wrote about 5,500 tracebacks per second with `--verbose`; the own loop makes 1 attempt per second at 0 % CPU and, with the early retry, answered a new client 0.02 s after a descriptor was freed (14 to 55 s before). Rejected: own loop on Linux only (macOS has the same asyncio code, two paths stay), documenting it (contradicts G6), patching asyncio internals. Known cost: bursts of about 1,000 simultaneous connects overflow the 100-connection backlog more often; no fallback path; macOS has no CI |
+| 2026-12-14 | M1.17: the proxy's own accept loop (`_listen`, `_accept_loop`) on every platform; `asyncio.start_server()` is no longer used. After an out-of-resources error the loop retries when a client connection closes, at the latest after `ACCEPT_RETRY_DELAY` | Owner. Measured on Linux (3.14): under sustained descriptor exhaustion asyncio's server climbed to a full CPU core within about 3 minutes in silent mode and wrote about 5,500 tracebacks per second with `--verbose`; the own loop makes 1 attempt per second at 0 % CPU and, with the early retry, answered a new client 0.02 s after a descriptor was freed (14 to 55 s before). Rejected: own loop on Linux only (macOS has the same asyncio code, two paths stay), documenting it (contradicts G6), patching asyncio internals. Known cost: bursts of about 1,000 simultaneous connects overflow the 100-connection backlog more often; no fallback path; macOS has no CI. Revised later that day: a burst costs no more than with asyncio's server (M1.17), so the backlog cost above no longer holds |
 | 2026-12-14 | The next release is 2.1.0 | Owner: M4.2 (empty credential variables are a usage error) and M1.17 (the accept implementation on Linux and macOS) are changes a user can notice, without removing documented behaviour |
 | 2026-12-14 | F1 (report the bound addresses on request) is approved for design and implementation; F2 (`--check-config`) is not started | Owner. F1 is opt-in output the user asks for, so it keeps "silent by default"; the option's name and format come from the design and its review |
 | 2026-12-14 | F1 is `--print-address`: once every socket listens, one line on stdout with every listening address (`host:port`, IPv6 in brackets with a numeric zone, IPv4 first, separated by spaces), flushed; no line on a usage error, a failed bind or a stop during startup; a line that cannot be written is a startup failure (exit 1). No public `Socks5Server.addresses`. Hard constraint 4 in `CLAUDE.md` gains the wording "`--print-address` writes one line with the listening addresses to stdout once the proxy listens; nothing else ever goes to stdout while it runs" when F1 lands | Owner, after the architect's design and the devils-advocate review. One line: a launcher reads one line and has everything. Stdout, not a file: nothing on disk, no stale file after `os._exit`. The name is permanent (`allow_abbrev=False`). Rejected: parsing `--verbose`, `--ready-file`, one line per address, printing only the first port, ignoring a failed write, a public attribute (not asked for, a semver commitment, stale after `stop()`) |

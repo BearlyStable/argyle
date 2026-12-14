@@ -9,16 +9,16 @@ the agent team in `.claude/agents/`.
 
 ```bash
 make check     # seconds: static Python 3.6 guards + protocol unit tests + hook tests (also the pre-commit hook)
-make test      # full suite, about 120 s on a small VM
-make strict    # same with -X dev -W error (what CI runs on Python 3.7+), about 170 s
+make test      # full suite, about 75 s on a 4-vCPU VM
+make strict    # same with -X dev -W error (what CI runs on Python 3.7+), about 80 s
 make py36      # full suite on Python 3.6: python3.6 on PATH, PY36=/path/to/python3.6, or Docker
 make counts    # tests per module, for the README table
 make hooks     # use .githooks/ as this clone's git hooks (once per clone)
 python3 proxy.py --port 0 --verbose    # run it; --port 0 picks a free port, shown in the log; --print-address prints it on stdout
 ```
 
-Slow modules (measured 2026-12-14 on a 4-vCPU Linux VM under load 7 to 11, so upper bounds): `test_cli` (~48 s),
-`test_hardening` (~38 s), `test_integration` (~11 s), `test_accept` (~8 s), `test_fuzz` (~2 s). Iterate with `make check` or a single module (`python3 -m unittest tests.test_cli`), run
+Slow modules (measured 2026-12-14 on a 4-vCPU Linux VM, one run each, 1-minute load 1.5 to 2.4 before each run): `test_cli` (~9 s),
+`test_hardening` (~25 s), `test_integration` (~10 s), `test_accept` (~9 s), `test_fuzz` (~1 s). Iterate with `make check` or a single module (`python3 -m unittest tests.test_cli`), run
 `make strict` before reporting done.
 
 ## Hard constraints

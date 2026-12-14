@@ -18,12 +18,12 @@ import struct
 import sys
 from unittest import mock
 
-from tests.support import AsyncTestCase, proxy
+from tests.support import HARNESS_TASKS, AsyncTestCase, proxy
 
 __all__ = [
     "IntegrationTestCase", "TargetServer", "Reply", "async_test", "free_port",
     "ipv6_loopback_available", "wait_until", "read_all", "abort_with_reset", "current_task",
-    "pending_tasks", "is_accept_task", "encode_address",
+    "pending_tasks", "stray_tasks", "is_accept_task", "encode_address",
     "build_request", "connect_request", "greet", "read_reply", "raising", "hang",
     "echo", "banner", "silent", "answer_after_eof", "hold_after_eof", "never_reads",
     "close_immediately", "reset_on_first_data", "send_then_half_close", "pusher",
@@ -89,6 +89,17 @@ def pending_tasks():
     """All unfinished tasks of the running loop (asyncio.all_tasks() is 3.7+, Task.all_tasks() 3.6)."""
     all_tasks = getattr(asyncio, "all_tasks", None) or asyncio.Task.all_tasks
     return set(task for task in all_tasks() if not task.done())
+
+
+def stray_tasks():
+    """A list of the unfinished tasks of the running loop that are neither the caller's own nor the test harness's.
+
+    What code under test left behind. ``current_task()`` alone is not enough before Python 3.12: ``run_async``'s
+    ``asyncio.wait_for`` runs the test body as an inner task, and the task that waits for it is pending too
+    (see ``support.HARNESS_TASKS``).
+    """
+    strays = pending_tasks() - set(HARNESS_TASKS) - set([current_task()])
+    return sorted(strays, key=repr)
 
 
 def is_accept_task(task):

@@ -31,8 +31,8 @@ import warnings
 from unittest import mock
 
 from tests.netutil import (
-    IntegrationTestCase, async_test, current_task, echo, greet, ipv6_loopback_available, pending_tasks, read_all,
-    silent, wait_until)
+    IntegrationTestCase, async_test, echo, greet, ipv6_loopback_available, pending_tasks, read_all, silent,
+    stray_tasks, wait_until)
 from tests.support import proxy
 
 
@@ -112,6 +112,29 @@ class PlannedAccept(object):
         if step is not None:
             return await step(listener)
         await self.loop.create_future()  # nothing more to accept: only a cancellation ends this
+
+
+class IterationCounter(object):
+    """Counts the iterations of an event loop: a callback that reschedules itself with ``call_soon`` runs exactly
+    once in every iteration. ``start()`` begins at zero, ``stop()`` ends it (the loop must not spin on afterwards)."""
+
+    def __init__(self, loop):
+        self.loop = loop
+        self.count = 0
+        self._handle = None
+
+    def start(self):
+        self.count = 0
+        self._handle = self.loop.call_soon(self._tick)
+
+    def _tick(self):
+        self.count += 1
+        self._handle = self.loop.call_soon(self._tick)
+
+    def stop(self):
+        if self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
 
 
 class OwnAcceptCase(IntegrationTestCase):
@@ -566,7 +589,7 @@ class AcceptedConnectionTests(OwnAcceptCase):
         script = self.install(ScriptedAccept(self.loop))
         server = await self.start_proxy()
         await wait_until(lambda: len(script.times) >= 1, what="the accept loop to wait for a client")
-        server._closing = True  # white box: stop() cancels the accept loop first, so this is the only way in
+        server._closing = True  # white box: the accept loop is parked, so stop() is not needed to put it in this state
         reader, writer = await self.open_client(server)
         writer.write(b"\x05\x01\x00")
         self.assertEqual(await read_all(reader, timeout=3, allow_reset=True), b"")
@@ -949,14 +972,23 @@ class LostListenerTests(OwnAcceptCase):
     async def test_stop_removes_the_reader_a_cancelled_accept_left_behind(self):
         """Python 3.6 leaves the reader of a cancelled sock_accept registered, and it would fail on the closed
         socket; stop() removes it before it closes the listener. Emulated here on any version: the accept
-        registers a reader and then never removes it. After a loss by cancellation and stop(), no reader is
-        left for the descriptor (remove_reader says whether one was)."""
+        registers a reader, and when stop() cancels it puts the reader back (it is cancelled by stop() only,
+        which first removes the reader itself: a reader that is back after the cancellation can only be removed
+        by the removal that comes after it). After stop(), no reader is left for the descriptor (remove_reader
+        says whether one was)."""
         fds = []
+        cancelled = []
 
         async def leaky_accept(listener):
-            self.loop.add_reader(listener.fileno(), lambda: None)
-            fds.append(listener.fileno())
-            await self.loop.create_future()
+            fd = listener.fileno()
+            self.loop.add_reader(fd, lambda: None)
+            fds.append(fd)
+            try:
+                await self.loop.create_future()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                self.loop.add_reader(fd, lambda: None)  # what 3.6 leaves behind
+                raise
 
         try:
             self.loop.add_reader(0, lambda: None)
@@ -967,13 +999,11 @@ class LostListenerTests(OwnAcceptCase):
         else:
             self.loop.remove_reader(0)
         with mock.patch.object(self.loop, "sock_accept", leaky_accept):
-            with self.assertLogs("socks5", level="INFO"):
-                server = await self.start_proxy()
-                await wait_until(lambda: len(fds) == 1, what="the accept to start")
-                server._accept_tasks[0].cancel()
-                await wait_until(lambda: server._accept_tasks[0].done(), what="the accept loop to end")
-                await asyncio.wait_for(server.stop(), 5)
+            server = await self.start_proxy()
+            await wait_until(lambda: len(fds) == 1, what="the accept to start")
+            await asyncio.wait_for(server.stop(), 5)
         self.assertEqual(len(fds), 1)
+        self.assertEqual(cancelled, [True], "stop() did not cancel the accept")
         self.assertFalse(self.loop.remove_reader(fds[0]), "stop() left the reader of the cancelled accept")
 
 
@@ -1128,10 +1158,11 @@ class AcceptFairnessTests(PlannedAcceptCase):
     @async_test
     async def test_the_pause_comes_after_the_client_task_has_its_done_callback(self):
         """The pause is ``await asyncio.sleep(0)`` in ``_accept_loop``, after the 100th connection was handed to its
-        client task (which has its done callback by then): a cancellation that arrives while the loop pauses (stop()
-        in the same moment) orphans nothing. Here the loop is cancelled as it enters that pause: it has accepted
-        100 connections, each of them was handed to a client task and is closed, and no client task is left in the
-        server's set (a task without a done callback never leaves it)."""
+        client task (which has its done callback by then): a cancellation that arrives while the loop pauses (the one
+        stop() sends to a loop that happens to be parked there) orphans nothing. White box, to hit that await at
+        will: the loop task is cancelled by hand as it enters that pause. It has accepted 100 connections, each of
+        them was handed to a client task and is closed, and no client task is left in the server's set (a task
+        without a done callback never leaves it)."""
         events = []
         script = self.plan({socket.AF_INET: ["conn"] * self.TOTAL}, events)
         self.close_at_cleanup(script)
@@ -1155,6 +1186,66 @@ class AcceptFairnessTests(PlannedAcceptCase):
         self.assertEqual(len(script.conns), 100)
         self.assertEqual([n for kind, n in events if kind == "serve"], list(range(100)))
         self.assertEqual([conn.fileno() for conn in script.conns], [-1] * 100)
+
+
+class AcceptBurstTests(PlannedAcceptCase):
+    """A burst of clients that are already queued is accepted in a handful of loop iterations. Accepting costs the
+    loop no iteration of its own (``await loop.sock_accept()`` of a queued connection does not suspend), only the
+    pause after every ACCEPT_BATCH accepts does: 3 iterations for 100 connections, whereas an accept that is held
+    in a task of its own and awaited through ``asyncio.shield`` costs 3 iterations *each* (100 queued clients took
+    302 iterations, and 150 simultaneous connects a second instead of 20 ms)."""
+
+    ITERATIONS = 10  # direct await: 3; asyncio's own server (2.0.0): 4
+
+    async def iterations_until(self, condition, limit=10.0):
+        """Loop iterations from now until ``condition()`` is true (checked once per iteration, polled for at most
+        ``limit`` seconds)."""
+        counter = IterationCounter(self.loop)
+        counter.start()
+        try:
+            deadline = self.loop.time() + limit
+            while not condition() and self.loop.time() < deadline:
+                await asyncio.sleep(0)
+        finally:
+            counter.stop()
+        return counter.count
+
+    @async_test
+    async def test_a_hundred_queued_connections_are_accepted_in_a_few_loop_iterations(self):
+        """100 real loopback connections are queued on the listener before the accept loop has run (start() creates
+        its task without a suspension, and the test connects without one): all 100 are accepted, each with its client
+        task, within ITERATIONS loop iterations."""
+        if sys.platform == "win32":
+            self.skipTest("the iterations of accepting on the Proactor loop (IOCP) are not the selector loop's")
+        server = await self.start_proxy()  # the accept loop has not had a step yet
+        for _ in range(100):
+            client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(client.close)
+            client.settimeout(5)
+            try:
+                client.connect(("127.0.0.1", server.port))  # queued: loopback completes at once
+            except socket.timeout:
+                self.skipTest("this kernel does not queue 100 connections on a listener with a backlog of 100")
+        iterations = await self.iterations_until(lambda: server.active_connections >= 100)
+        self.assertEqual(server.active_connections, 100)
+        self.assertLessEqual(iterations, self.ITERATIONS,
+                             "100 queued connections took %d loop iterations to accept" % iterations)
+
+    @async_test
+    async def test_two_hundred_and_fifty_ready_connections_take_three_batches_of_iterations(self):
+        """250 connections that are ready at once (the scripted accept never suspends, as the real one does not for a
+        queued client; the kernel's backlog would not hold 250 real ones): the loop pauses once per 100 accepts, so
+        all 250 are accepted and their clients have started within ITERATIONS loop iterations."""
+        events = []
+        script = self.plan({socket.AF_INET: ["conn"] * 250}, events)
+        self.close_at_cleanup(script)
+        self.stub_clients(events)
+        server = await self.start_proxy()
+        iterations = await self.iterations_until(lambda: len([e for e in events if e[0] == "serve"]) >= 250)
+        self.assertEqual([n for kind, n in events if kind == "serve"], list(range(250)))
+        self.assertLessEqual(iterations, self.ITERATIONS,
+                             "250 ready connections took %d loop iterations to accept" % iterations)
+        self.assertFalse(server._accept_tasks[0].done())
 
 
 class LostWakeUpTests(PlannedAcceptCase):
@@ -1291,17 +1382,20 @@ class SharedWakeUpTests(PlannedAcceptCase):
 
 
 class StopRaceTests(PlannedAcceptCase):
-    """M1.17 review: stop() cancels the accept loop, and a connection that was accepted in that very moment (its
-    result is set, the loop has not been resumed with it yet) must not be dropped for the garbage collector to
-    find ("ResourceWarning: unclosed socket", which ``make strict`` turns into a failure). It is closed at once
-    when the result has already arrived, and when it arrives after the cancellation by a done callback."""
+    """M1.17 review: stop() against a connection that is being accepted in that very moment. stop() removes the
+    listeners' readers (so no accept can complete from then on), yields once (an accept whose result has already
+    been set is delivered, and the connection is closed like any other client's), cancels the accept loops and
+    closes the listeners. Nothing may be dropped for the garbage collector to find ("ResourceWarning: unclosed
+    socket", which ``make strict`` turns into a failure), and no client may be left connected to a server that has
+    stopped. Cancelling the accept loop task by hand is not a way to stop (a connection whose result is set
+    at that moment is lost): everything here goes through ``stop()``."""
 
     def listener_resource_warnings(self, caught, server):
         needle = "'127.0.0.1', %d" % server.port  # the laddr of every socket accepted by this server
         return [str(w.message) for w in caught
                 if issubclass(w.category, ResourceWarning) and needle in str(w.message)]
 
-    async def sees_close(self, client, timeout=2.0):
+    async def sees_close(self, client, timeout=1.0):
         """True if ``client`` sees its connection closed (EOF or reset) within ``timeout`` seconds."""
         client.setblocking(False)
         deadline = self.loop.time() + timeout
@@ -1317,68 +1411,118 @@ class StopRaceTests(PlannedAcceptCase):
                 return False
             await asyncio.sleep(0.01)
 
+    OFFSETS = range(-3, 8)
+
     @async_test
-    async def test_a_client_connecting_as_stop_begins_is_closed_not_left_to_the_garbage_collector(self):
-        """Real sockets, the real accept: a client connects, the test yields k loop iterations (k = 0 to 7, so
-        that some k puts the completed accept into the iteration in which stop() cancels the loop, whichever way
-        the loop schedules it) and calls stop(). Whatever k is: after stop() returns the client sees its
-        connection closed at once (EOF or reset, not a socket kept open by a dead task), and when the stopped
-        server's finished tasks are let go and the garbage collector has run, no ResourceWarning about a socket
-        of this server was raised (``make strict`` fails a test for the "Exception ignored" a finalizer prints)."""
-        for k in range(8):
-            with self.subTest(k=k):
+    async def test_a_client_connecting_around_the_stop_is_closed_or_refused_never_left_open(self):
+        """Real sockets, the real accept: a client connects ``d`` loop iterations relative to the call of stop()
+        (d = -3 to 0: it connected first and the test yielded -d iterations; d = 1 to 7: a callback makes it
+        connect d iterations after stop() began, whichever of the steps of stop() that falls into). Whatever d is,
+        when stop() has returned the client either was refused or sees its connection closed within a second (EOF
+        or reset: not a socket held open by a dead task), and once the stopped server's finished tasks are let go
+        and the garbage collector has run, no ResourceWarning about a socket of this server was raised (``make
+        strict`` fails a test for the "Exception ignored" a finalizer prints). The connection that arrives one
+        iteration after stop() begins is the one that a stop() that cancels first loses (the accept's result is
+        set, the cancellation reaches the loop and drops it)."""
+        for d in self.OFFSETS:
+            with self.subTest(d=d):
                 server = proxy.Socks5Server("127.0.0.1", 0)
                 self._proxies.append(server)
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     await server.start()
-                    for _ in range(3):
+                    for _ in range(5):
                         await asyncio.sleep(0)  # the accept loop is waiting in sock_accept
                     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     self.addCleanup(client.close)
-                    client.connect(("127.0.0.1", server.port))  # queued: loopback completes at once
-                    for _ in range(k):
-                        await asyncio.sleep(0)
-                    await asyncio.wait_for(server.stop(), 5)
-                    closed = await self.sees_close(client)
+                    outcome = []
+
+                    def connect():
+                        try:
+                            client.connect(("127.0.0.1", server.port))  # queued at once on loopback
+                            outcome.append("connected")
+                        except OSError:  # the listener is closed already
+                            outcome.append("refused")
+
+                    def connect_in(iterations):
+                        if iterations <= 0:
+                            connect()
+                        else:
+                            self.loop.call_soon(connect_in, iterations - 1)
+
+                    if d <= 0:
+                        connect()
+                        for _ in range(-d):
+                            await asyncio.sleep(0)
+                    else:
+                        self.loop.call_soon(connect_in, d - 1)
+                    await server.stop()  # not wrapped: wait_for would move the iteration stop() begins in
+                    await wait_until(lambda: outcome, what="the client's connect to have run")
+                    closed = outcome == ["refused"] or await self.sees_close(client)
                     del server._accept_tasks[:]  # a finished task keeps its traceback, and so what it held
                     gc.collect()
-                self.assertEqual(self.listener_resource_warnings(caught, server), [])
                 self.assertTrue(closed, "the client's connection was still open after stop() had returned")
+                self.assertEqual(self.listener_resource_warnings(caught, server), [])
                 self.assertEqual(server.active_connections, 0)
 
     @async_test
-    async def test_a_result_that_arrived_with_the_cancellation_is_closed_at_once(self):
-        """The accept's result is set and, in the same iteration, stop() begins (``_closing``, cancel of the loop
-        task): the loop is resumed with the cancellation, not with the connection. The connection is closed
-        when the loop task has ended, and no client task is made for it."""
+    async def test_a_result_that_arrived_as_stop_begins_is_closed_not_dropped(self):
+        """The accept's result is set and, in the same iteration, stop() begins: the loop is resumed with the
+        connection before it is cancelled (the accept loop is not cancelled in the iteration the result was set
+        in), and the connection is closed, one way or the other: by the loop that sees that the server is closing,
+        or by the client task that stop() cancels. Nothing is left open, no client task is left."""
         accepts = []
 
         def sock_accept(listener):  # a plain function returning a future, like the 3.6 loop's
             accepts.append(self.loop.create_future())
             return accepts[-1]
 
-        started = self.stub_clients()
+        self.stub_clients()
         with mock.patch.object(self.loop, "sock_accept", sock_accept):
             server = await self.start_proxy()
             await wait_until(lambda: accepts, what="the accept loop to wait")
             conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.addCleanup(conn.close)
-            task = server._accept_tasks[0]
             accepts[0].set_result((conn, ("127.0.0.1", 40000)))
-            server._closing = True
-            task.cancel()
-            await wait_until(task.done, what="the accept loop to end")
-            await asyncio.wait_for(server.stop(), 5)
+            await server.stop()  # begins in the iteration in which the result was set
         self.assertEqual(conn.fileno(), -1, "the connection was dropped open")
-        self.assertEqual(started, [])
         self.assertEqual(server.active_connections, 0)
+        self.assertTrue(all(task.done() for task in server._accept_tasks))
 
     @async_test
-    async def test_a_result_that_arrives_after_the_cancellation_is_closed_by_a_callback(self):
+    async def test_an_accept_that_failed_as_stop_begins_is_retrieved_and_only_logged_at_debug(self):
+        """Same moment, but what the accept ended with is an exception that is not an OSError: it ends the accept
+        loop after stop() began, which is no loss (nothing at INFO or above, the loss future stays unresolved), one
+        DEBUG record says what it was, and it is retrieved (no "Task exception was never retrieved" when the task
+        is collected)."""
+        accepts = []
+
+        def sock_accept(listener):
+            accepts.append(self.loop.create_future())
+            return accepts[-1]
+
+        with mock.patch.object(self.loop, "sock_accept", sock_accept):
+            with self.assertLogs("socks5", level="DEBUG") as captured:
+                server = await self.start_proxy()
+                await wait_until(lambda: accepts, what="the accept loop to wait")
+                accepts[0].set_exception(RuntimeError("accept broke"))
+                await server.stop()
+                await asyncio.sleep(0.05)  # the callback of the ended task has run
+        self.assertTrue(all(task.done() for task in server._accept_tasks))
+        self.assertFalse(server._listeners_lost.done())
+        self.assertEqual([r.getMessage() for r in captured.records if r.levelno >= logging.INFO
+                          and "listening on" not in r.getMessage()], [], captured.output)
+        self.assertEqual(len([r for r in captured.records if "RuntimeError" in r.getMessage()
+                              and "accept broke" in r.getMessage()]), 1, captured.output)
+        del accepts[:], server._accept_tasks[:]
+        gc.collect()  # a task whose exception nobody retrieved reports it when it is collected
+        self.assertEqual([record.getMessage() for record in self._error_records.records], [])
+
+    @async_test
+    async def test_an_accept_that_swallows_the_cancellation_and_returns_a_connection_has_it_closed(self):
         """An accept that completes in spite of the cancellation (the cancellation reaches it, and it returns the
         connection it has accepted all the same: what a swallowed cancellation does, Python 3.8 to 3.11) hands over
-        a connection after the loop has been told to stop: it is closed, and no client task is made for it."""
+        a connection after stop() began: it is closed, and no client keeps it."""
         conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(conn.close)
         entered = []
@@ -1390,91 +1534,52 @@ class StopRaceTests(PlannedAcceptCase):
             except asyncio.CancelledError:
                 return conn, ("127.0.0.1", 40000)  # accepted before the cancellation was noticed
 
-        started = self.stub_clients()
+        self.stub_clients()
         with mock.patch.object(self.loop, "sock_accept", sock_accept):
             server = await self.start_proxy()
             await wait_until(lambda: entered, what="the accept loop to wait")
             await asyncio.wait_for(server.stop(), 5)
-            await asyncio.sleep(0.05)  # a done callback of the accept has run
+            await asyncio.sleep(0.05)
         self.assertEqual(conn.fileno(), -1, "the connection was dropped open")
-        self.assertEqual(started, [])
         self.assertEqual(server.active_connections, 0)
+        self.assertTrue(all(task.done() for task in server._accept_tasks))
 
-    def loopback_pair(self):
-        """``(accepted, client)``: the two ends of a real loopback connection, both closed at the end of the test."""
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
-            client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.addCleanup(client.close)
-            client.connect(listener.getsockname())  # queued: loopback completes at once
-            accepted, _ = listener.accept()
-        self.addCleanup(accepted.close)
-        return accepted, client
-
-    async def stop_with_accept_that_outlives_the_withdrawal(self):
-        """Start a proxy whose accept ignores its cancellation and ends only when the test says so, stop the proxy
-        and return ``(server, accepts, late, started)`` (``accepts[0]`` is the accept's task) once stop() has returned and the accept is still
-        running: the loop gave up on it (``_withdraw`` yields a few iterations at most) long ago."""
-        late = self.loop.create_future()
-        accepts = []
-
-        async def sock_accept(listener):
-            accepts.append(current_task())
-            while not late.done():  # a cancellation is noticed and ignored, as 3.8 to 3.11 can
-                try:
-                    await asyncio.shield(late)
-                except asyncio.CancelledError:
-                    if late.done():
-                        break
-            return late.result()
-
-        started = self.stub_clients()
-        patcher = mock.patch.object(self.loop, "sock_accept", sock_accept)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+    @async_test
+    async def test_an_accept_that_is_pending_when_stop_runs_leaves_no_task_and_nothing_unretrieved(self):
+        """The ordinary case with real sockets: the accept loop waits for a client, stop() ends it. No task of
+        the server is left pending (not the accept loop, not an accept the loop held), and when the finished
+        tasks are let go and collected nothing is logged ("Task was destroyed but it is pending", "Task
+        exception was never retrieved")."""
         server = await self.start_proxy()
-        await wait_until(lambda: accepts, what="the accept loop to wait")
+        for _ in range(5):
+            await asyncio.sleep(0)  # the accept loop is waiting in sock_accept
         await asyncio.wait_for(server.stop(), 5)
-        self.assertTrue(all(task.done() for task in server._accept_tasks), "stop() left the accept loop running")
-        for _ in range(10):  # far more than _withdraw's own yields
-            await asyncio.sleep(0)
-        self.assertFalse(accepts[0].done(), "the accept ended inside stop(): this is not the late path")
-        return server, accepts, late, started
-
-    @async_test
-    async def test_a_result_that_arrives_long_after_stop_returned_is_closed_by_the_callback(self):
-        """The accept's result arrives only after the loop gave up on the accept and stop() returned. The
-        connection it carries is closed by the callback the loop left on the accept: it is not kept open until
-        the garbage collector finds it (a ResourceWarning, which ``make strict`` fails), the peer sees it close,
-        and no client task is made for it."""
-        accepted, client = self.loopback_pair()
-        server, accepts, late, started = await self.stop_with_accept_that_outlives_the_withdrawal()
-        accept = accepts[0]
-        self.assertNotEqual(accepted.fileno(), -1)  # nothing has closed it yet: it has not arrived
-        late.set_result((accepted, ("127.0.0.1", 40000)))
-        await wait_until(accept.done, what="the accept to end")
-        await asyncio.sleep(0)  # a done callback runs one iteration after the task ends
-        self.assertEqual(accepted.fileno(), -1, "the late connection was left open")
-        self.assertTrue(await self.sees_close(client), "the client never saw its connection close")
-        self.assertEqual(started, [])
-        self.assertEqual(server.active_connections, 0)
-
-    @async_test
-    async def test_an_accept_that_fails_long_after_stop_returned_is_retrieved_and_logs_nothing(self):
-        """Same, but the late end is an exception: the callback retrieves it (nothing closes, nobody is told),
-        so no "Task exception was never retrieved" is logged when the accept is collected."""
-        server, accepts, late, started = await self.stop_with_accept_that_outlives_the_withdrawal()
-        accept = accepts[0]
-        late.set_exception(OSError(errno.EBADF, "bad file descriptor"))
-        await wait_until(accept.done, what="the accept to end")
-        await asyncio.sleep(0)
-        self.assertEqual(started, [])
-        self.assertEqual(server.active_connections, 0)
-        # Let go of everything that holds the accept task: a finished accept loop keeps its traceback, and so its frames.
-        del accept, accepts[:], server._accept_tasks[:]
-        gc.collect()  # a task whose exception nobody retrieved reports it when it is collected
+        await asyncio.sleep(0.05)
+        self.assertEqual(stray_tasks(), [])
+        del server._accept_tasks[:]
+        gc.collect()
         self.assertEqual([record.getMessage() for record in self._error_records.records], [])
+
+    @async_test
+    async def test_a_second_stop_that_begins_while_the_first_is_under_way_leaves_nothing_pending(self):
+        """stop() twice at once (a signal and a lost listener, say), the second ``k`` loop iterations after the
+        first (k = 0 to 4: it is cancelling again at every step the first one takes): both return, no task is left
+        pending and the listener is closed. (A second cancellation that reaches an accept loop which is settling
+        the accept it held leaves that accept pending for ever.)"""
+        for k in range(5):
+            with self.subTest(k=k):
+                server = await self.start_proxy()
+                for _ in range(5):
+                    await asyncio.sleep(0)  # the accept loop is waiting in sock_accept
+                first = asyncio.ensure_future(server.stop())
+                for _ in range(k):
+                    await asyncio.sleep(0)
+                second = asyncio.ensure_future(server.stop())
+                await asyncio.wait_for(asyncio.gather(first, second), 5)
+                await asyncio.sleep(0.05)
+                self.assertEqual(stray_tasks(), [])
+                self.assertEqual(server._sockets[0].fileno(), -1)
+                self.assertTrue(all(task.done() for task in server._accept_tasks))
 
 
 class DefaultAcceptPathTests(IntegrationTestCase):

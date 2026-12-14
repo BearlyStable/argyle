@@ -47,7 +47,7 @@ except ImportError:  # Windows
 
 from tests import loopback, test_hardening
 from tests.test_cli import ProxyProcess
-from tests.netutil import async_test, current_task, ipv6_loopback_available, pending_tasks, wait_until
+from tests.netutil import async_test, current_task, ipv6_loopback_available, stray_tasks, wait_until
 from tests.support import (ROOT, WINDOWS, AsyncTestCase, child_env, popen_kwargs, proxy, scaled, send_stop)
 
 PROXY_PY = os.path.join(ROOT, "proxy.py")
@@ -162,15 +162,30 @@ class StalledLookupMainCase(test_hardening.InProcessMainCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         real_bind = socket.socket.bind  # the loopback guard's wrapper, which refuses a non-loopback address
+        real_socketpair = socket.socketpair
         binds = self.binds
+        inside = threading.local()  # per thread: is it in the middle of socket.socketpair()?
 
         def bind(sock, address, *args):
-            binds.append(address)
+            if not getattr(inside, "socketpair", False):
+                binds.append(address)
             return real_bind(sock, address, *args)
 
-        patcher = mock.patch.object(socket.socket, "bind", bind)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        def socketpair(*args, **kwargs):
+            # Windows has no socketpair(): the standard library emulates it with a listener on 127.0.0.1 (bind,
+            # listen, connect, accept), and every event loop makes one for its self-pipe. That bind is the loop's
+            # own, made before the proxy looks anything up, and it is not a socket the proxy bound.
+            outer = getattr(inside, "socketpair", False)
+            inside.socketpair = True
+            try:
+                return real_socketpair(*args, **kwargs)
+            finally:
+                inside.socketpair = outer
+
+        for target, name, replacement in ((socket.socket, "bind", bind), (socket, "socketpair", socketpair)):
+            patcher = mock.patch.object(target, name, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         # Registered last, so it runs first: before the loops are closed (a lookup that returns after that
         # would hand its answer to a closed loop) and before the signal handlers are given back.
         self.addCleanup(self._release_and_join)
@@ -540,7 +555,7 @@ class RunTests(AsyncTestCase):
                 self.assertEqual(status, 0)
                 self.assertTrue(gate.cancelled(), "start() was not cancelled: the lookup is still pending")
                 self.assertEqual(recorder.created, [], "a socket was made after the stop")
-                self.assertEqual([task for task in pending_tasks() if task is not current_task()], [],
+                self.assertEqual(stray_tasks(), [],
                                  "_run left a task behind")
             finally:
                 recorder.close_leftovers(self.loop)
@@ -565,7 +580,7 @@ class RunTests(AsyncTestCase):
             self.assertTrue(server.cleaned, "_run returned while start() was still cleaning up")
             self.assertTrue(server.task.done(), "_run returned while the start task was still running")
             self.assertTrue(server.task.cancelled())
-            self.assertEqual([task for task in pending_tasks() if task is not current_task()], [])
+            self.assertEqual(stray_tasks(), [])
         finally:
             run.cancel()
             await asyncio.gather(run, return_exceptions=True)
@@ -587,7 +602,7 @@ class RunTests(AsyncTestCase):
             self.assertTrue(server.task.cancelled())
             self.assertEqual(server.cancellations, 1)
             self.assertEqual([msg for msg in logs.messages(logging.WARNING)], [])
-            self.assertEqual([task for task in pending_tasks() if task is not current_task()], [])
+            self.assertEqual(stray_tasks(), [])
         finally:
             run.cancel()
             await asyncio.gather(run, return_exceptions=True)
@@ -614,7 +629,7 @@ class RunTests(AsyncTestCase):
                 self.assertTrue(run.cancelled(), "_run did not end cancelled")
                 self.assertTrue(gate.cancelled(), "the lookup was left pending: start() was not cancelled with _run")
                 self.assertEqual(recorder.created, [])
-                self.assertEqual([task for task in pending_tasks() if task is not current_task()], [],
+                self.assertEqual(stray_tasks(), [],
                                  "_run left a task behind")
             finally:
                 recorder.close_leftovers(self.loop)
@@ -641,7 +656,7 @@ class RunTests(AsyncTestCase):
             server.let_go()
             await wait_until(server.task.done, what="the start task to end")
             self.assertTrue(server.task.cancelled())
-            self.assertEqual([task for task in pending_tasks() if task is not current_task()], [])
+            self.assertEqual(stray_tasks(), [])
         finally:
             await self.let_go_and_wait(server)
             run.cancel()
@@ -652,8 +667,8 @@ class RunTests(AsyncTestCase):
         """M4.4 (finding 2): start() ignores every cancellation: _cancel_until_done gives up after its rounds
         and _run returns 0 all the same, with one WARNING saying that startup did not end (the start task is
         still there, and nothing else says so). The rounds and the interval are made small here by wrapping
-        the helper, which _run calls as ``_cancel_until_done([starting])``; the wording is not pinned beyond
-        "startup" and "did not end"."""
+        the helper, which _run calls as ``_cancel_until_done([stopping, starting])``; the wording is not pinned
+        beyond "startup" and "did not end"."""
         server = _IgnoresEveryCancellation(self.loop)
         quick = functools.partial(proxy._cancel_until_done, rounds=3, interval=0.01)
         run = asyncio.ensure_future(proxy._run(server))

@@ -90,7 +90,7 @@ BUFFER_SIZE = 64 * 1024  # per-read chunk and StreamReader limit; bounds memory 
 ACCEPT_RETRY_DELAY = 1.0  # seconds to wait after EMFILE and friends at most: a closing client ends the wait early
 ACCEPT_ERROR_DELAY = 0.01  # seconds after an unexpected accept error, so a failing listener cannot spin the CPU
 ACCEPT_ERROR_BURST = 200  # consecutive unexpected errors that only yield before that delay, see _accept_loop
-ACCEPT_BATCH = 100  # accepts in a row before the loop yields: the listen backlog, as asyncio's server took at most backlog + 1
+ACCEPT_BATCH = 100  # accepts in a row before the loop yields to the clients: the listen backlog, as asyncio's server took
 
 EXIT_STARTUP_FAILED = 1  # could not start, and also: an accept loop ended while the proxy was running
 
@@ -529,16 +529,6 @@ async def _listen(host, port):
     return sockets
 
 
-def _close_accepted(accept):
-    """Close the connection a finished accept holds, if any; return the exception it ended with (retrieved)."""
-    if accept.cancelled():
-        return None
-    exc = accept.exception()
-    if exc is None:
-        accept.result()[0].close()
-    return exc
-
-
 class Socks5Server:
     """Listens for SOCKS5 clients and serves each one in its own coroutine.
 
@@ -637,7 +627,10 @@ class Socks5Server:
         """Accept on one listening socket until cancelled.
 
         An OSError never ends it (it is retried); anything else ends the loop, which ends the server
-        (see start()).
+        (see start()). The accept is awaited directly: it costs no extra loop iteration, and a connection
+        it returns is handed to a client task before the next suspension. stop() makes cancelling it safe
+        (see there); cancelling this task by other means can still drop one accepted connection to the
+        garbage collector, and on the Proactor loop so can a completion dequeued in the cancel iteration.
         """
         loop = asyncio.get_event_loop()
         failures = 0
@@ -648,16 +641,8 @@ class Socks5Server:
             if self._freed is None or self._freed.done():
                 self._freed = loop.create_future()
             armed = self._freed
-            # Held, and shielded from the loop's own cancellation: cancelling a sock_accept whose result has
-            # already been set loses the connection, so _withdraw decides what to do with it.
-            accept = asyncio.ensure_future(loop.sock_accept(listener))
             try:
-                conn, address = await asyncio.shield(accept)
-            except asyncio.CancelledError:
-                failure = await self._withdraw(accept)
-                if failure is not None:  # the accept's own end reaches _accept_ended, as it did before
-                    raise failure
-                raise
+                conn, address = await loop.sock_accept(listener)
             except OSError as exc:
                 log.debug("accept failed: %s: %s", type(exc).__name__, exc)
                 if exc.errno in _ACCEPT_RESOURCE_ERRNOS:
@@ -691,33 +676,10 @@ class Socks5Server:
             task.add_done_callback(finished)
             batch += 1
             if batch >= ACCEPT_BATCH:  # after the callback: a cancellation here must orphan nothing
+                # A connection that is already queued is accepted without yielding, so this is what lets
+                # the clients accepted so far run.
                 batch = 0
                 await asyncio.sleep(0)
-
-    @staticmethod
-    async def _withdraw(accept):
-        """Settle an accept the loop stopped waiting for, because the loop was cancelled; return how it failed.
-
-        A connection it already holds is closed; one that arrives later is closed by a done callback. Whatever
-        it ends with is retrieved. The yields give an accept that has just completed the iterations it needs
-        to hand over its result (cancelling it first would lose the connection); an accept that is still
-        pending is cancelled, and one that answers with an exception rather than a cancellation returns it.
-        """
-        failure = None
-        try:
-            for _ in range(2):
-                if accept.done():
-                    break
-                await asyncio.sleep(0)
-            if not accept.done():
-                accept.cancel()
-                await asyncio.sleep(0)
-        finally:
-            if accept.done():
-                failure = _close_accepted(accept)
-            else:
-                accept.add_done_callback(_close_accepted)
-        return failure
 
     async def _serve_accepted(self, conn, address, started):
         started.append(True)
@@ -739,11 +701,25 @@ class Socks5Server:
         await self._serve(reader, writer, address)  # its finally closes the writer
 
     async def stop(self):
-        """Stop listening, cancel every client coroutine and wait until they are gone."""
+        """Stop listening, cancel every client coroutine and wait until they are gone.
+
+        Cancelling an accept whose result is already set would lose that connection. So the listeners'
+        readers go first (selector loops: no readiness callback can accept from now on), and one yield
+        delivers a result that was already set: the accept loop resumes, sees ``_closing`` and closes it,
+        or hands it to a client task that is cancelled with the others. Only then are the accept loops
+        cancelled. Residual windows: cancelling an accept loop directly, not through here, and on the
+        Proactor loop a completion dequeued in the cancel iteration, can still drop one connection.
+        """
         self._closing = True
+        loop = asyncio.get_event_loop()
+        for sock in self._sockets:
+            try:
+                loop.remove_reader(sock.fileno())
+            except (NotImplementedError, OSError, ValueError):  # the Proactor loop has no readers
+                pass
+        await asyncio.sleep(0)
         # Before the listeners are closed, so that no pending accept runs on a closed socket.
         await _cancel_until_done(lambda: [task for task in self._accept_tasks if not task.done()])
-        loop = asyncio.get_event_loop()
         for sock in self._sockets:
             try:
                 # Python 3.6 leaves the reader of a cancelled sock_accept registered, and it would
@@ -955,8 +931,8 @@ async def _run(server, print_address=False):
                 return EXIT_STARTUP_FAILED
         await asyncio.wait([stopping, server._listeners_lost], return_when=asyncio.FIRST_COMPLETED)
     finally:
-        stopping.cancel()
-        await _cancel_until_done([starting])
+        # stopping too: cancel() only schedules it, and main() must not return with it still pending
+        await _cancel_until_done([stopping, starting])
         if not starting.done():
             log.warning("startup did not end after repeated cancellation: exiting without it")
     if server._listeners_lost.done():  # a loss wins over a stop seen in the same iteration
